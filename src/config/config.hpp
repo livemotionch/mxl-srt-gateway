@@ -54,8 +54,22 @@ struct ProgramSelect
     std::vector<int> audioPids;
 };
 
+// Coded egress (source "coded"): one TS stream from a coded receiver ("video", "audio-<n>").
+// pid / language / label override what the flow's tags say (0 / empty: the tags', the default PID).
+struct CodedStreamConfig
+{
+    std::string receiver;
+    int pid = 0;
+    std::string language;
+    std::string label;
+};
+
 struct EgressSettings
 {
+    // "raw": the egress encodes the raw flows (as before). "coded": it muxes encoded flows
+    // (mxl-encoder) from its coded receivers, in the order of `streams`, without any encoder.
+    std::string source = "raw";
+    std::vector<CodedStreamConfig> streams;
     std::string codec = "h264";
     int bitrate = 15000000;
     double gopSeconds = 1.0;
@@ -181,4 +195,21 @@ void validateConfig(Config const& config);
 std::string assignListenerPort(Config const& config, ChannelConfig const& channel);
 
 AccessPolicy policyFor(SrtEndpointConfig const& endpoint);
+
+// Coded egress: the PID of streams[index] (its own, else video_pid for the video, else
+// video_pid + 1 + its index among the audio streams).
+int codedStreamPid(EgressSettings const& egress, std::size_t index);
+// CBR muxrate of a coded egress: per stream, its AUs in TS packets (the mean AU of
+// bitrate / 8 / AUs per s, +5 % for AUs larger than the mean, plus the PES header, 19 bytes
+// video / 14 audio, rounded up to whole 184-byte payloads of 188-byte packets), plus PAT, PMT
+// and SDT (22 packets/s) and a PCR packet every pcr_ms, plus 2 %.
+struct CodedRate
+{
+    std::int64_t bitrate = 0;
+    double ausPerSecond = 0;
+    bool video = false;
+};
+std::int64_t codedMuxrate(std::vector<CodedRate> const& streams, int pcrMs);
+// "video" -> 0, "audio-<n>" -> n (1…16), else -1.
+int codedReceiverIndex(std::string const& receiver);
 } // namespace srtgw

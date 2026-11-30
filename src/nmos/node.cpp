@@ -4,6 +4,7 @@
 #include "util/logging.hpp"
 #include "util/net.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -133,6 +134,14 @@ std::string NmosNode::summary() const
         {
             add("receiver", ids.videoReceiver(channel), channel.label + " video");
             add("receiver", ids.audioReceiver(channel), channel.label + " audio");
+            if (channel.egress.source == "coded")
+            {
+                add("receiver", ids.codedReceiver(channel, "video"), channel.label + " coded video");
+                for (int n = 1; n <= 16; ++n)
+                {
+                    add("receiver", ids.codedReceiver(channel, "audio-" + std::to_string(n)), channel.label + " coded audio " + std::to_string(n));
+                }
+            }
         }
     }
     out += "],\"error\":\"" + log::jsonEscape(impl_->error) + "\"}";
@@ -317,6 +326,17 @@ void NmosNode::start()
                             {
                                 impl_->channels.setRoute(channel.id, false, route);
                             }
+                            else if (channel.egress.source == "coded")
+                            {
+                                for (int n = 0; n <= 16; ++n)
+                                {
+                                    std::string const name = n == 0 ? "video" : "audio-" + std::to_string(n);
+                                    if (id == ids.codedReceiver(channel, name))
+                                    {
+                                        impl_->channels.setCodedRoute(channel.id, name, route);
+                                    }
+                                }
+                            }
                         }
                         log::info("nmos_activation", {{"id", id}, {"domain", domain}, {"flow", flow}, {"enable", enable ? "true" : "false"}});
                     });
@@ -427,6 +447,84 @@ void NmosNode::start()
                                 ensure(nodeModel.connection_resources, std::move(connection));
                                 receiverIds.push_back(us(receiverId));
                             }
+                            if (channel.egress.source == "coded")
+                            {
+                                // Coded receivers (docs/encoded-flows-contract.md §2): the encoder senders' flows.
+                                for (int n = 0; n <= 16; ++n)
+                                {
+                                    std::string const name = n == 0 ? "video" : "audio-" + std::to_string(n);
+                                    std::string const receiverId = ids.codedReceiver(channel, name);
+                                    auto receiver = n == 0 ? nmos::make_receiver(us(receiverId), us(ids.device), nmos::transports::mxl, {}, nmos::formats::video,
+                                                                 {nmos::media_type{U("video/H264")}, nmos::media_type{U("video/H265")}}, nodeModel.settings)
+                                                           : nmos::make_receiver(us(receiverId), us(ids.device), nmos::transports::mxl, {}, nmos::formats::audio,
+                                                                 {nmos::media_type{U("audio/mpeg4-generic")}, nmos::media_type{U("audio/MPA")}, nmos::media_type{U("audio/smpte302m")}},
+                                                                 nodeModel.settings);
+                                    std::string const text = channel.label + (n == 0 ? " coded video" : " coded audio " + std::to_string(n));
+                                    receiver.data[U("label")] = web::json::value::string(us(text));
+                                    receiver.data[U("description")] = web::json::value::string(us(text));
+                                    tagGroup(receiver, channel.label, n == 0 ? "Coded video" : "Coded audio " + std::to_string(n));
+                                    receiver.data[U("tags")][U("urn:x-lm:internal")] = web::json::value_of({web::json::value::string(U("true"))});
+                                    ensure(nodeModel.node_resources, std::move(receiver));
+                                    auto connection = nmos::make_connection_mxl_receiver(us(receiverId), {});
+                                    connection.data[U("active")][U("master_enable")] = web::json::value::boolean(false);
+                                    ensure(nodeModel.connection_resources, std::move(connection));
+                                    receiverIds.push_back(us(receiverId));
+                                }
+                            }
+                        }
+                    }
+                    // Resources of channels that left coded mode or were deleted: a receiver or sender
+                    // of this device that no channel wants any more goes (a sender with its flow and
+                    // source).
+                    {
+                        std::vector<nmos::id> staleReceivers;
+                        std::vector<nmos::id> staleSenders;
+                        for (auto const& resource : nodeModel.node_resources)
+                        {
+                            if (!resource.has_data() || !resource.data.has_field(U("device_id")) || resource.data.at(U("device_id")).as_string() != us(ids.device))
+                            {
+                                continue;
+                            }
+                            if (resource.type == nmos::types::receiver && std::find(receiverIds.begin(), receiverIds.end(), resource.id) == receiverIds.end())
+                            {
+                                staleReceivers.push_back(resource.id);
+                            }
+                            else if (resource.type == nmos::types::sender && std::find(senderIds.begin(), senderIds.end(), resource.id) == senderIds.end())
+                            {
+                                staleSenders.push_back(resource.id);
+                            }
+                        }
+                        for (auto const& id : staleReceivers)
+                        {
+                            nmos::erase_resource(nodeModel.connection_resources, id);
+                            nmos::erase_resource(nodeModel.node_resources, id);
+                            log::info("nmos_resource_removed", {{"kind", "receiver"}, {"id", su(id)}});
+                        }
+                        for (auto const& id : staleSenders)
+                        {
+                            nmos::id flowId;
+                            nmos::id sourceId;
+                            auto const sender = nmos::find_resource(nodeModel.node_resources, id);
+                            if (sender != nodeModel.node_resources.end() && sender->data.has_field(U("flow_id")) && sender->data.at(U("flow_id")).is_string())
+                            {
+                                flowId = sender->data.at(U("flow_id")).as_string();
+                                auto const flow = nmos::find_resource(nodeModel.node_resources, flowId);
+                                if (flow != nodeModel.node_resources.end() && flow->data.has_field(U("source_id")))
+                                {
+                                    sourceId = flow->data.at(U("source_id")).as_string();
+                                }
+                            }
+                            nmos::erase_resource(nodeModel.connection_resources, id);
+                            nmos::erase_resource(nodeModel.node_resources, id);
+                            if (!flowId.empty())
+                            {
+                                nmos::erase_resource(nodeModel.node_resources, flowId);
+                            }
+                            if (!sourceId.empty())
+                            {
+                                nmos::erase_resource(nodeModel.node_resources, sourceId);
+                            }
+                            log::info("nmos_resource_removed", {{"kind", "sender"}, {"id", su(id)}});
                         }
                     }
                     auto senders = web::json::value::array();

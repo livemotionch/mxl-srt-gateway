@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace srtgw
@@ -46,6 +47,8 @@ struct ChannelMetrics
     std::string encoder;
     std::string sourceFormat;
     std::string targetFormat;
+    // Coded egress: (stream, up).
+    std::vector<std::pair<std::string, int>> codedInputs;
 };
 
 struct ProcessMetrics

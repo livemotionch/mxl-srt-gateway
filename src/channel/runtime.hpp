@@ -29,6 +29,10 @@ public:
     [[nodiscard]] ProcessMetrics metrics() const;
     void setRoute(std::string const& id, bool video, FlowRoute route);
     [[nodiscard]] FlowRoute route(std::string const& id, bool video) const;
+    // Coded egress receivers ("video", "audio-<n>").
+    void setCodedRoute(std::string const& id, std::string const& receiver, FlowRoute route);
+    [[nodiscard]] FlowRoute codedRoute(std::string const& id, std::string const& receiver) const;
+    [[nodiscard]] std::string domainPath(std::string const& domainId) const;
     [[nodiscard]] std::shared_ptr<MxlDomain> outputDomain() const;
     [[nodiscard]] NmosIds ids() const;
 
@@ -57,6 +61,8 @@ private:
     static void stopSlot(Slot& slot);
     std::map<std::string, FlowRoute> videoRoutes_;
     std::map<std::string, FlowRoute> audioRoutes_;
+    // channel id -> receiver -> route
+    std::map<std::string, std::map<std::string, FlowRoute>> codedRoutes_;
     std::uint64_t routeGeneration_ = 0;
 };
 } // namespace srtgw

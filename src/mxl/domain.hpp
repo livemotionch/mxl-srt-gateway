@@ -60,6 +60,9 @@ public:
     [[nodiscard]] std::string const& path() const;
     [[nodiscard]] std::string const& id() const;
     void garbageCollect();
+    // Removes the flow directory <id>.mxl-flow when its flow_def.json is not `def` (a flow of the
+    // same id from other settings). True when it removed one.
+    bool removeFlowUnlessDefinedAs(std::string const& flowId, std::string const& def);
 #if SRTGW_WITH_MXL
     [[nodiscard]] mxlInstance instance() const;
     // mxlCreateFlowWriter, never while garbageCollect runs, retried once. A flow left by a killed

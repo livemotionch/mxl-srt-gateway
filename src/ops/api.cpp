@@ -292,6 +292,23 @@ HttpResponse Api::handle(HttpRequest const& request) const
                     (void)existing;
                     return text(200, channelToJson(channel, false));
                 }
+                if (path.size() == 5 && path[4] == "coded-route" && request.method == "POST")
+                {
+                    // A coded receiver's activation without IS-05 (tests, tools): as an IS-05
+                    // activation of "<label> coded video" / "<label> coded audio <n>".
+                    auto const body = json::parse(request.body, nullptr);
+                    auto const receiver = json::fieldString(body, "receiver", "");
+                    if (codedReceiverIndex(receiver) < 0)
+                    {
+                        return text(400, "{\"error\":\"receiver must be video or audio-1 … audio-16\"}");
+                    }
+                    FlowRoute route;
+                    route.active = json::fieldBool(body, "active", true);
+                    route.domainId = json::fieldString(body, "domain_id", "");
+                    route.flowId = json::fieldString(body, "flow_id", "");
+                    channels_.setCodedRoute(id, receiver, route);
+                    return text(200, channels_.channelJson(id, true));
+                }
                 if (path.size() == 5 && path[4] == "route" && request.method == "POST")
                 {
                     auto const body = json::parse(request.body, nullptr);

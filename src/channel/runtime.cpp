@@ -85,6 +85,13 @@ void ChannelManager::loadRoutes()
         {
             audioRoutes_[item.first] = read(*json::field(item.second, "audio"));
         }
+        if (auto const coded = json::field(item.second, "coded"); coded && coded->is<picojson::object>())
+        {
+            for (auto const& receiver : coded->get<picojson::object>())
+            {
+                codedRoutes_[item.first][receiver.first] = read(receiver.second);
+            }
+        }
     }
     log::info("routes_loaded", {{"path", path}});
 }
@@ -109,6 +116,10 @@ void ChannelManager::saveRoutes() const
     {
         ids[item.first] = 1;
     }
+    for (auto const& item : codedRoutes_)
+    {
+        ids[item.first] = 1;
+    }
     auto write = [](FlowRoute const& route) {
         picojson::object obj;
         obj["active"] = picojson::value(route.active);
@@ -127,6 +138,15 @@ void ChannelManager::saveRoutes() const
         if (audioRoutes_.count(item.first) != 0)
         {
             channel["audio"] = write(audioRoutes_.at(item.first));
+        }
+        if (codedRoutes_.count(item.first) != 0)
+        {
+            picojson::object coded;
+            for (auto const& receiver : codedRoutes_.at(item.first))
+            {
+                coded[receiver.first] = write(receiver.second);
+            }
+            channel["coded"] = picojson::value(coded);
         }
         root[item.first] = picojson::value(channel);
     }
@@ -235,7 +255,9 @@ void ChannelManager::launch(ChannelConfig const& channel)
         auto configured = channel;
         configured.announceAddress = config.hostAddress;
         slot.egress = std::make_unique<EgressPipeline>(configured, encoder, [this](std::string const& id, bool* mirror) { return openInput(id, mirror); },
-            [this, id = channel.id](bool video) { return route(id, video); });
+            [this, id = channel.id](bool video) { return route(id, video); },
+            [this, id = channel.id](std::string const& receiver) { return codedRoute(id, receiver); },
+            [this](std::string const& domainId) { return domainPath(domainId); });
     }
     IngestPipeline* ingest = nullptr;
     EgressPipeline* egress = nullptr;
@@ -387,6 +409,41 @@ void ChannelManager::setRoute(std::string const& id, bool video, FlowRoute route
     saveRoutes();
 }
 
+void ChannelManager::setCodedRoute(std::string const& id, std::string const& receiver, FlowRoute route)
+{
+    std::lock_guard const lock{mu_};
+    route.generation = ++routeGeneration_;
+    log::info("route_updated", {{"channel", id}, {"kind", "coded " + receiver}, {"flow", route.flowId}, {"active", route.active ? "true" : "false"}});
+    codedRoutes_[id][receiver] = std::move(route);
+    saveRoutes();
+}
+
+FlowRoute ChannelManager::codedRoute(std::string const& id, std::string const& receiver) const
+{
+    std::lock_guard const lock{mu_};
+    auto const it = codedRoutes_.find(id);
+    if (it == codedRoutes_.end())
+    {
+        return {};
+    }
+    auto const found = it->second.find(receiver);
+    return found == it->second.end() ? FlowRoute{} : found->second;
+}
+
+std::string ChannelManager::domainPath(std::string const& domainId) const
+{
+    auto const config = store_.config();
+    if (domainId.empty())
+    {
+        return {};
+    }
+    if (domainId == config.mxlOutputDomainId)
+    {
+        return config.mxlOutputDomainDir;
+    }
+    return resolveDomainPath(config.mxlDomainScanPath, domainId);
+}
+
 FlowRoute ChannelManager::route(std::string const& id, bool video) const
 {
     std::lock_guard const lock{mu_};
@@ -516,7 +573,24 @@ std::string ChannelManager::channelJson(std::string const& id, bool wrapped) con
     }
     out << "]},\"route\":{\"video_domain\":\"" << videoRoute.domainId << "\",\"video_flow\":\"" << videoRoute.flowId << "\",\"video_active\":"
         << (videoRoute.active ? "true" : "false") << ",\"audio_domain\":\"" << audioRoute.domainId << "\",\"audio_flow\":\"" << audioRoute.flowId
-        << "\",\"audio_active\":" << (audioRoute.active ? "true" : "false") << "},\"thumbnail\":\"/api/v1/channels/" << jsonEscape(id) << "/thumbnail\"}";
+        << "\",\"audio_active\":" << (audioRoute.active ? "true" : "false") << "}";
+    if (channel.direction == "egress")
+    {
+        out << ",\"source\":\"" << jsonEscape(channel.egress.source) << "\",\"muxrate\":" << status.codedMuxrate << ",\"fill_bytes\":" << status.codedFillBytes
+            << ",\"coded\":[";
+        for (std::size_t i = 0; i < status.coded.size(); ++i)
+        {
+            auto const& c = status.coded[i];
+            auto const r = codedRoute(id, c.receiver);
+            out << (i != 0 ? "," : "") << "{\"receiver\":\"" << jsonEscape(c.receiver) << "\",\"state\":\"" << c.state << "\",\"flow\":\"" << jsonEscape(c.flowId)
+                << "\",\"domain\":\"" << jsonEscape(r.domainId) << "\",\"codec\":\"" << jsonEscape(c.codec) << "\",\"pid\":" << c.pid << ",\"language\":\""
+                << jsonEscape(c.language) << "\",\"label\":\"" << jsonEscape(c.label) << "\",\"bitrate\":" << c.bitrate << ",\"in_mux\":" << (c.inMux ? "true" : "false")
+                << ",\"aus\":" << c.aus << ",\"dropped\":" << c.dropped << ",\"reopens\":" << c.reopens << ",\"overruns\":" << c.overruns << ",\"gaps\":" << c.gaps
+                << "}";
+        }
+        out << "]";
+    }
+    out << ",\"thumbnail\":\"/api/v1/channels/" << jsonEscape(id) << "/thumbnail\"}";
     return out.str();
 }
 
@@ -577,6 +651,10 @@ ProcessMetrics ChannelManager::metrics() const
         item.encoder = status.encoder;
         item.sourceFormat = status.sourceFormat;
         item.targetFormat = status.targetFormat;
+        for (auto const& coded : status.coded)
+        {
+            item.codedInputs.emplace_back(coded.receiver, coded.state == "up" ? 1 : 0);
+        }
         metrics.channels.push_back(std::move(item));
     }
     return metrics;

@@ -98,6 +98,10 @@ std::string renderMetrics(ProcessMetrics const& metrics)
         out << "mxl_srt_gateway_encode_latency_seconds_bucket{channel=\"" << id << "\",le=\"+Inf\"} " << channel.encodeLatencyCount << "\n";
         out << "mxl_srt_gateway_encode_latency_seconds_sum{channel=\"" << id << "\"} " << channel.encodeLatencySum << "\n";
         out << "mxl_srt_gateway_encode_latency_seconds_count{channel=\"" << id << "\"} " << channel.encodeLatencyCount << "\n";
+        for (auto const& [stream, upValue] : channel.codedInputs)
+        {
+            out << "mxl_srt_gateway_egress_coded_input_up{channel=\"" << id << "\",stream=\"" << stream << "\"} " << upValue << "\n";
+        }
     }
     out << "mxl_srt_gateway_process_resident_bytes " << metrics.residentBytes << "\n";
     out << "mxl_srt_gateway_process_cpu_seconds " << metrics.cpuSeconds << "\n";

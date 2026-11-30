@@ -7,7 +7,7 @@ places the code does not follow a library's marketing name literally.
 
 | Piece | Pin |
 | --- | --- |
-| MXL | `218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7` on `dmf-mxl/mxl`, `MXL_ENABLE_FABRICS_OFI=OFF` |
+| MXL | `ce5ac2bffa5d4cc14e1202d5a1ccca3b68f67ca3` on `dmf-mxl/mxl`, `MXL_ENABLE_FABRICS_OFI=OFF` |
 | nmos-cpp | `fe303849527394b03bdedc8f161f377fe458bb62` (same commit as mxl-decklink / mxl-multiviewer; it has the MXL transport) |
 | libsrt | `v1.5.4`, `ENABLE_ENCRYPTION=ON`, `USE_ENCLIB=openssl` |
 | FFmpeg | `n7.1.5` |

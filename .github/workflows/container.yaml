@@ -50,14 +50,46 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=GPL-2.0-or-later
-            io.dmf.mxl.revision=218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7
+            io.dmf.mxl.revision=ce5ac2bffa5d4cc14e1202d5a1ccca3b68f67ca3
 
       - uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/Dockerfile
+          target: runtime
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - id: meta-encoder
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/mxl-encoder
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=nightly-dev,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,prefix=git-,format=short
+          flavor: |
+            latest=false
+          labels: |
+            org.opencontainers.image.title=mxl-encoder
+            org.opencontainers.image.description=Encodes raw MXL flows into encoded MXL event flows
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=GPL-2.0-or-later
+            io.dmf.mxl.revision=ce5ac2bffa5d4cc14e1202d5a1ccca3b68f67ca3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: encoder-runtime
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta-encoder.outputs.tags }}
+          labels: ${{ steps.meta-encoder.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

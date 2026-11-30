@@ -16,7 +16,7 @@ Other components, under their own licences:
 | libsoxr | LGPL-2.1+ | resampler, selected when FFmpeg was built with it; swresample remains the fallback |
 | libsrt `v1.5.4` | MPL-2.0 | SRT sockets, encryption via OpenSSL in the image |
 | OpenSSL | Apache-2.0 | libsrt encryption in the image |
-| MXL `218ddaa` | Apache-2.0 | shared-memory flows |
+| MXL `ce5ac2b` | Apache-2.0 | shared-memory flows |
 | nmos-cpp `fe30384` | Apache-2.0 | IS-04 / IS-05 node |
 | Vue 3, Vite | MIT | admin UI, compiled in, no CDN |
 | doctest | MIT | `third_party/doctest` |

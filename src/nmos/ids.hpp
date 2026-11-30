@@ -19,6 +19,8 @@ struct NmosIds
     std::string audioSender(ChannelConfig const& channel, int index) const;
     std::string videoReceiver(ChannelConfig const& channel) const;
     std::string audioReceiver(ChannelConfig const& channel) const;
+    // Coded egress: "video" or "audio-<n>".
+    std::string codedReceiver(ChannelConfig const& channel, std::string const& receiver) const;
 };
 
 NmosIds makeNmosIds(std::string const& seed);

@@ -2,6 +2,7 @@
 
 #include "media/adapt.hpp"
 #include "media/cuda_convert.hpp"
+#include "media/encode.hpp"
 #include "media/framesync.hpp"
 #include "media/matrix.hpp"
 #include "media/slate.hpp"
@@ -44,27 +45,6 @@ void sleepUnlessStopped(std::atomic<bool> const& stop, int ms)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-}
-
-struct Once
-{
-    Once()
-    {
-        av_log_set_level(AV_LOG_ERROR);
-    }
-};
-
-void ffmpegOnce()
-{
-    static Once once;
-    (void)once;
-}
-
-std::string ffError(int code)
-{
-    char buf[AV_ERROR_MAX_STRING_SIZE] = {};
-    av_strerror(code, buf, sizeof(buf));
-    return buf;
 }
 
 bool cudaFilterChainAvailable(AdaptationPlan const& plan)
@@ -259,49 +239,6 @@ void appendPipe(BytePipe& pipe, std::uint8_t const* data, int size)
     pipe.up = true;
 }
 
-// The v210 codecs are intra-only and cheap to run but not to open: one context per
-// thread and raster instead of one per frame.
-struct V210Codec
-{
-    AVCodecContext* ctx = nullptr;
-    int width = 0;
-    int height = 0;
-
-    ~V210Codec()
-    {
-        avcodec_free_context(&ctx);
-    }
-
-    AVCodecContext* get(bool encoder, int w, int h)
-    {
-        if (ctx != nullptr && width == w && height == h)
-        {
-            return ctx;
-        }
-        avcodec_free_context(&ctx);
-        AVCodec const* codec = encoder ? avcodec_find_encoder(AV_CODEC_ID_V210) : avcodec_find_decoder(AV_CODEC_ID_V210);
-        if (codec == nullptr || (ctx = avcodec_alloc_context3(codec)) == nullptr)
-        {
-            return nullptr;
-        }
-        ctx->width = w;
-        ctx->height = h;
-        if (encoder)
-        {
-            ctx->pix_fmt = AV_PIX_FMT_YUV422P10LE;
-            ctx->time_base = AVRational{1, 25};
-        }
-        if (avcodec_open2(ctx, codec, nullptr) < 0)
-        {
-            avcodec_free_context(&ctx);
-            return nullptr;
-        }
-        width = w;
-        height = h;
-        return ctx;
-    }
-};
-
 void packV210(AVFrame* frame, std::vector<std::uint8_t>& packed)
 {
     packed.clear();
@@ -355,32 +292,6 @@ private:
     std::mutex mu_;
     std::vector<std::unique_ptr<std::vector<std::uint8_t>>> free_;
 };
-
-AVFrame* unpackV210(std::uint8_t const* data, int size, int width, int height)
-{
-    if (data == nullptr || size <= 0)
-    {
-        return nullptr;
-    }
-    thread_local V210Codec decoder;
-    AVCodecContext* ctx = decoder.get(false, width, height);
-    if (ctx == nullptr)
-    {
-        return nullptr;
-    }
-    AVPacket* packet = av_packet_alloc();
-    packet->data = const_cast<std::uint8_t*>(data);
-    packet->size = size;
-    AVFrame* frame = av_frame_alloc();
-    if (avcodec_send_packet(ctx, packet) < 0 || avcodec_receive_frame(ctx, frame) < 0)
-    {
-        av_frame_free(&frame);
-    }
-    packet->data = nullptr;
-    packet->size = 0;
-    av_packet_free(&packet);
-    return frame;
-}
 
 std::vector<std::uint8_t> encodeJpeg(std::uint8_t const* v210, int width, int height)
 {
@@ -486,53 +397,6 @@ const AVCodec* findVideoDecoder(AVCodecID id, std::string const& prefer, std::st
         *used = std::string(avcodec_get_name(id)) + "-cpu";
     }
     return codec;
-}
-
-// NV12 CUDA frames for NVENC input, in the GPU's primary context.
-AVBufferRef* cudaFramePool(int width, int height)
-{
-    AVBufferRef* device = nullptr;
-    AVDictionary* options = nullptr;
-    av_dict_set(&options, "primary_ctx", "1", 0);
-    int const created = av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, nullptr, options, 0);
-    av_dict_free(&options);
-    if (created < 0)
-    {
-        return nullptr;
-    }
-    AVBufferRef* frames = av_hwframe_ctx_alloc(device);
-    av_buffer_unref(&device);
-    if (frames == nullptr)
-    {
-        return nullptr;
-    }
-    auto* ctx = reinterpret_cast<AVHWFramesContext*>(frames->data);
-    ctx->format = AV_PIX_FMT_CUDA;
-    ctx->sw_format = AV_PIX_FMT_NV12;
-    ctx->width = width;
-    ctx->height = height;
-    if (av_hwframe_ctx_init(frames) < 0)
-    {
-        av_buffer_unref(&frames);
-    }
-    return frames;
-}
-
-// An audio encoder's input format: float when it takes it (the egress FIFO is float), else
-// integers (SMPTE 302M: s32, MP2: s16).
-AVSampleFormat audioSampleFormat(AVCodec const* codec)
-{
-    for (AVSampleFormat const wanted : {AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_S32, AV_SAMPLE_FMT_S32P, AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_S16P})
-    {
-        for (auto const* format = codec->sample_fmts; format != nullptr && *format != AV_SAMPLE_FMT_NONE; ++format)
-        {
-            if (*format == wanted)
-            {
-                return wanted;
-            }
-        }
-    }
-    return AV_SAMPLE_FMT_FLTP;
 }
 
 bool openDecoder(AVCodecContext** ctx, AVCodec const* codec, AVCodecParameters const* params, AVBufferRef* hw)
@@ -1935,11 +1799,13 @@ void IngestPipeline::runClock()
     }
 }
 
-EgressPipeline::EgressPipeline(ChannelConfig config, std::string encoder, DomainFn domains, RouteFn routes)
+EgressPipeline::EgressPipeline(ChannelConfig config, std::string encoder, DomainFn domains, RouteFn routes, CodedRouteFn codedRoutes, DomainPathFn domainPaths)
     : config_(std::move(config))
     , encoderPref_(std::move(encoder))
     , domains_(std::move(domains))
     , routes_(std::move(routes))
+    , codedRoutes_(std::move(codedRoutes))
+    , domainPaths_(std::move(domainPaths))
 {
     status_.targetFormat = config_.target.label();
     status_.state = "idle";
@@ -2036,6 +1902,14 @@ void EgressPipeline::run()
         primary.closeAll();
         duplicate.closeAll();
     });
+
+    if (config_.egress.source == "coded")
+    {
+        runCoded(primary, duplicate);
+        stop_.store(true);
+        connector.join();
+        return;
+    }
 
     auto const slateFrame = renderSlate(config_.target.width, config_.target.height, config_.label, true);
     // Declared before the readers: a reader is released into its domain's instance.
@@ -2146,171 +2020,32 @@ void EgressPipeline::run()
         {
             return true;
         }
-        std::string name;
-        // Why NVENC was wanted (ENCODER auto) but the CPU encodes.
-        std::string fallback;
-        bool nvenc = encoderPref_ != "cpu";
-        if (nvenc)
+        VideoEncoderParams params;
+        params.settings = config_.egress;
+        params.target = config_.target;
+        params.cbrHrd = config_.egress.mux == "cbr";
+        OpenedVideoEncoder opened;
+        if (!openVideoEncoder(params, encoderPref_, &opened, error, gpuFrames))
         {
-            name = config_.egress.codec == "hevc" ? "hevc_nvenc" : "h264_nvenc";
-        }
-        AVCodec const* codec = nvenc ? avcodec_find_encoder_by_name(name.c_str()) : nullptr;
-        if (codec == nullptr)
-        {
-            if (encoderPref_ == "nvenc")
-            {
-                *error = "NVENC is not available";
-                return false;
-            }
-            fallback = nvenc ? "no_nvenc_encoder" : "";
-            name = config_.egress.codec == "hevc" ? "libx265" : "libx264";
-            codec = avcodec_find_encoder_by_name(name.c_str());
-            nvenc = false;
-        }
-        if (codec == nullptr)
-        {
-            *error = "encoder " + name + " is not available in this build";
+            gpuFrames = nullptr;
             return false;
         }
-        if (config_.target.interlaced && config_.egress.codec == "hevc")
-        {
-            *error = "HEVC interlaced encoding is not supported";
-            return false;
-        }
-        videoEnc = avcodec_alloc_context3(codec);
-        videoEnc->width = config_.target.width;
-        videoEnc->height = config_.target.height;
-        videoEnc->pix_fmt = AV_PIX_FMT_YUV420P;
-        videoEnc->time_base = AVRational{config_.target.rate.den, config_.target.rate.num};
-        videoEnc->framerate = AVRational{config_.target.rate.num, config_.target.rate.den};
-        videoEnc->bit_rate = config_.egress.bitrate;
-        videoEnc->rc_max_rate = config_.egress.bitrate;
-        videoEnc->rc_buffer_size = config_.egress.bitrate;
-        videoEnc->gop_size = std::max(1, static_cast<int>(std::llround(config_.target.rate.hz() * config_.egress.gopSeconds)));
-        videoEnc->max_b_frames = config_.egress.bframes;
-        videoEnc->color_primaries = AVCOL_PRI_BT709;
-        videoEnc->color_trc = AVCOL_TRC_BT709;
-        videoEnc->colorspace = AVCOL_SPC_BT709;
-        if (config_.target.interlaced)
-        {
-            videoEnc->flags |= AV_CODEC_FLAG_INTERLACED_DCT;
-        }
-        if (nvenc)
-        {
-            av_opt_set(videoEnc->priv_data, "preset", config_.egress.nvencPreset.c_str(), 0);
-            av_opt_set(videoEnc->priv_data, "tune", config_.egress.nvencTune.c_str(), 0);
-            av_opt_set(videoEnc->priv_data, "rc", "cbr", 0);
-            av_opt_set(videoEnc->priv_data, "forced-idr", "1", 0);
-            // NVENC takes CUDA frames: v210 becomes NV12 on the GPU instead of being
-            // unpacked and converted on the CPU.
-            if (cudaconvert::available() && gpuFrames == nullptr)
-            {
-                gpuFrames = cudaFramePool(config_.target.width, config_.target.height);
-            }
-            if (gpuFrames != nullptr)
-            {
-                videoEnc->pix_fmt = AV_PIX_FMT_CUDA;
-                videoEnc->hw_frames_ctx = av_buffer_ref(gpuFrames);
-            }
-        }
-        else if (name == "libx264")
-        {
-            if (config_.egress.threads > 0)
-            {
-                videoEnc->thread_count = config_.egress.threads;
-            }
-            av_opt_set(videoEnc->priv_data, "preset", config_.egress.preset.c_str(), 0);
-            av_opt_set(videoEnc->priv_data, "tune", config_.egress.tune.c_str(), 0);
-            av_opt_set(videoEnc->priv_data, "nal-hrd", config_.egress.mux == "cbr" ? "cbr" : "none", 0);
-        }
-        else
-        {
-            av_opt_set(videoEnc->priv_data, "preset", "ultrafast", 0);
-            av_opt_set(videoEnc->priv_data, "tune", "zerolatency", 0);
-        }
-            if (avcodec_open2(videoEnc, codec, nullptr) < 0)
-            {
-                avcodec_free_context(&videoEnc);
-                if (nvenc && encoderPref_ == "auto")
-                {
-                    encoderPref_ = "cpu";
-                    nvenc = false;
-                    fallback = "open_failed";
-                    name = config_.egress.codec == "hevc" ? "libx265" : "libx264";
-                    codec = avcodec_find_encoder_by_name(name.c_str());
-                    if (codec == nullptr)
-                    {
-                        *error = "CPU encoder " + name + " is not available";
-                        return false;
-                    }
-                    videoEnc = avcodec_alloc_context3(codec);
-                    videoEnc->width = config_.target.width;
-                    videoEnc->height = config_.target.height;
-                    videoEnc->pix_fmt = AV_PIX_FMT_YUV420P;
-                    videoEnc->time_base = AVRational{config_.target.rate.den, config_.target.rate.num};
-                    videoEnc->framerate = AVRational{config_.target.rate.num, config_.target.rate.den};
-                    videoEnc->bit_rate = config_.egress.bitrate;
-                    videoEnc->rc_max_rate = config_.egress.bitrate;
-                    videoEnc->rc_buffer_size = config_.egress.bitrate;
-                    videoEnc->gop_size = std::max(1, static_cast<int>(std::llround(config_.target.rate.hz() * config_.egress.gopSeconds)));
-                    videoEnc->max_b_frames = 0;
-                    if (name == "libx264" && config_.egress.threads > 0)
-                    {
-                        videoEnc->thread_count = config_.egress.threads;
-                    }
-                    av_opt_set(videoEnc->priv_data, "preset", name == "libx264" ? config_.egress.preset.c_str() : "ultrafast", 0);
-                    av_opt_set(videoEnc->priv_data, "tune", name == "libx264" ? config_.egress.tune.c_str() : "zerolatency", 0);
-                    if (avcodec_open2(videoEnc, codec, nullptr) < 0)
-                    {
-                        avcodec_free_context(&videoEnc);
-                        *error = "failed to open " + name;
-                        return false;
-                    }
-                }
-                else
-                {
-                    *error = "failed to open " + name;
-                    if (config_.target.interlaced)
-                    {
-                        *error += " (interlaced encoding was refused by the encoder)";
-                    }
-                    return false;
-                }
-            }
+        videoEnc = opened.ctx;
+        gpuFrames = opened.gpuFrames;
+        std::string const name = opened.name;
+        std::string const fallback = opened.fallback;
+        bool const nvenc = opened.nvenc;
         status_.encoder = name;
         log::info("codec_opened", {{"channel", config_.id}, {"direction", "egress"}, {"codec", name}, {"hw", nvenc ? "nvenc" : "none"}, {"fallback", fallback}});
         for (auto const& track : config_.egress.audioTracks)
         {
-            std::string audioName = track.codec == "aac" ? "aac" : track.codec == "mp2" ? "mp2" : track.codec == "ac3" ? "ac3" : track.codec == "opus" ? "libopus" : "s302m";
-            AVCodec const* audioCodec = avcodec_find_encoder_by_name(audioName.c_str());
-            if (audioCodec == nullptr && track.codec == "opus")
-            {
-                audioCodec = avcodec_find_encoder_by_name("opus");
-                audioName = "opus";
-            }
-            if (audioCodec == nullptr)
-            {
-                audioEnc.push_back(nullptr);
-                continue;
-            }
-            AVCodecContext* ctx = avcodec_alloc_context3(audioCodec);
             int const channels = static_cast<int>(track.channels.size());
-            av_channel_layout_default(&ctx->ch_layout, channels);
-            ctx->sample_rate = 48000;
-            ctx->sample_fmt = audioSampleFormat(audioCodec);
-            ctx->bit_rate = track.bitrate > 0 ? track.bitrate : defaultAudioBitrate(track.codec, track.layout);
-            ctx->time_base = AVRational{1, 48000};
-            // FFmpeg's SMPTE 302M encoder is marked experimental and does not open otherwise.
-            if ((audioCodec->capabilities & AV_CODEC_CAP_EXPERIMENTAL) != 0)
+            std::string audioName;
+            std::string audioError;
+            AVCodecContext* ctx = openAudioEncoder(track.codec, channels, track.bitrate, track.layout, &audioName, &audioError);
+            if (ctx == nullptr && !audioError.starts_with("encoder "))
             {
-                ctx->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
-            }
-            if (int const opened = avcodec_open2(ctx, audioCodec, nullptr); opened < 0)
-            {
-                log::error("audio_encoder_failed", {{"channel", config_.id}, {"codec", audioName}, {"channels", std::to_string(channels)}, {"error", ffError(opened)}});
-                avcodec_free_context(&ctx);
-                audioEnc.push_back(nullptr);
-                continue;
+                log::error("audio_encoder_failed", {{"channel", config_.id}, {"codec", audioName}, {"channels", std::to_string(channels)}, {"error", audioError}});
             }
             audioEnc.push_back(ctx);
         }

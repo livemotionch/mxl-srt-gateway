@@ -204,6 +204,24 @@ void MxlDomain::garbageCollect()
 #endif
 }
 
+bool MxlDomain::removeFlowUnlessDefinedAs(std::string const& flowId, std::string const& def)
+{
+    std::lock_guard const lock{flowsMu_};
+    auto const dir = std::filesystem::path(path_) / (flowId + ".mxl-flow");
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec))
+    {
+        return false;
+    }
+    if (readFile(dir / "flow_def.json") == def)
+    {
+        return false;
+    }
+    std::filesystem::remove_all(dir, ec);
+    log::info("mxl_flow_replaced", {{"flow", flowId}, {"error", ec ? ec.message() : ""}});
+    return !ec;
+}
+
 #if SRTGW_WITH_MXL
 mxlStatus MxlDomain::createFlowWriter(std::string const& flowId, std::string const& def, char const* options, mxlFlowWriter* writer, mxlFlowConfigInfo* info,
     bool* created)

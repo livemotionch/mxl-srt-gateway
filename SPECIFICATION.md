@@ -76,7 +76,7 @@ SCTE-35, subtitles/teletext, HDR, ST 2110, RTMP/RIST/WebRTC, recording.
 ## 3. Technology and build
 
 - C++20, CMake ≥ 3.24, Ninja; GCC ≥ 12 or Clang ≥ 16.
-- MXL `dmf-mxl/mxl` `release/v1.1` at `218ddaa` (shared platform pin, one build
+- MXL `dmf-mxl/mxl` `main` at `ce5ac2b` (event flows for encoded media; one build
   variable), `-DMXL_ENABLE_FABRICS_OFI=OFF`.
 - nmos-cpp at the commit used by mxl-decklink / mxl-fabrics-agent / mxl-multiviewer.
 - libsrt 1.5.x (exact version pinned), built with encryption (OpenSSL).

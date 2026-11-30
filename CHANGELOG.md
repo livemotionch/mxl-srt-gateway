@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- MXL `main` at `ce5ac2b` (event flows) instead of `release/v1.1`. Nothing changes for the gateway's own flows.
+- Encoded flows over MXL event flows (`src/coded/`): writer (header + fragments, sequence numbers, flags, `grain_rate` from bitrate and AU rate, stable flow ids, tags) and reader (reassembly, resync at the next sync point after a start, an overrun, a sequence gap, a broken fragment chain or a bad header).
+- `mxl-encoder`, a second program and image (`docker build --target encoder-runtime`): encodes one video and up to 16 audio tracks once into encoded flows, with NMOS coded senders, an HTTP API and `mxl_encoder_*` metrics (README, "mxl-encoder"). `mxl-coded-probe` reads encoded flows. Tested with `tests/integration/encoder.sh`.
+- Coded egress: `egress.source: "coded"` and `egress.streams` mux encoded flows into the TS without any encoder, with coded NMOS receivers, `POST /api/v1/channels/:id/coded-route`, per-stream status and `mxl_srt_gateway_egress_coded_input_up` (README, "Coded egress"). Tested with `tests/integration/coded_egress.sh`.
+- The egress encoder setup moved to `src/media/encode.cpp`, shared with `mxl-encoder`; the gateway's egress encodes as before.
+
 ## 1.5.1
 
 ### Features

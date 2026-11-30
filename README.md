@@ -54,7 +54,7 @@ Pins, recorded in `IMPLEMENTATION_PLAN.md`:
 
 | Component | Pin |
 | --- | --- |
-| MXL `release/v1.1` | `218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7` (`-DMXL_ENABLE_FABRICS_OFI=OFF`) |
+| MXL `main` (event flows) | `ce5ac2bffa5d4cc14e1202d5a1ccca3b68f67ca3` (`-DMXL_ENABLE_FABRICS_OFI=OFF`) |
 | nmos-cpp | `fe303849527394b03bdedc8f161f377fe458bb62` |
 | libsrt | `v1.5.4` (OpenSSL encryption in the image) |
 | FFmpeg | `n7.1.5` |
@@ -318,6 +318,151 @@ with `?secrets=1` the URL has `&passphrase=` (and `&pbkeylen=` when the key is
 not AES-128), like the config export. The Channels tab shows the URL under the
 request line with a Copy button and, for a channel with a passphrase, a "With
 passphrase" button that fetches that.
+
+## mxl-encoder
+
+A second program built from the same sources (`build/mxl-encoder`, image target
+`encoder-runtime`, `ghcr.io/leeo86/mxl-encoder`). It encodes once what SRT outputs send: one
+video (H.264/HEVC, NVENC when available, else libx264/libx265) and up to 16 audio tracks (AAC
+in ADTS, MPEG-1 Layer II, SMPTE 302M), and writes one **encoded flow** per stream: an MXL event
+flow of access units (the wire format of `lm-mxl-stack` `docs/encoded-flows-contract.md` §1,
+code in `src/coded/`). It reuses the egress encode path of the gateway (`src/media/encode.cpp`,
+the frame sync, hold and loss picture, the adaptation, the audio encoders and 302M packing).
+
+- **Video**: one raw v210 receiver. Frames at the document's rate whatever the source does: a
+  missing grain repeats the last good frame up to `loss.hold_ms`, then `loss.then` (`hold`: the
+  last frame, `black`, `slate`) with header flag bit 3 (substitute). A source whose head stands
+  still for 3 grains (a paused writer) is lost too. Another raster is scaled/deinterlaced as the
+  gateway does. SPS/PPS (VPS) before every IDR, an IDR exactly every `gop_seconds`.
+- **Audio**: 16 raw audio receivers; `routes[i]` = output channel i+1 of a track from (receiver,
+  channel). A receiver without audio gives silence with bit 3. One thread reads the receivers on
+  the video's frame clock (25 fps without video) and feeds every track.
+- **Timestamps**: TAI ns of the source media (the grain read, `read_offset_grains` = 2 frames
+  before the output tick; the audio samples of the same time). DTS = PTS without B-frames.
+- **Flow ids**: UUIDv5(UUIDv5(URL namespace, `NMOS_SEED`), `/coded/video` |
+  `/coded/audio/<track id>`); the NMOS flow has the same id. A settings change replaces the
+  flow (other `grain_rate` and tag) under the same id: readers see it gone and open it again,
+  the first AU has the discontinuity flag. A restart with the same settings adopts the flow.
+
+Environment (the gateway's names where they exist): `NMOS_*`, `MXL_DOMAIN_SCAN_PATH`,
+`MXL_OUTPUT_DOMAIN_DIR` (`MXL_OUTPUT_DOMAIN_ID`, `MXL_HISTORY_DURATION_MS`), `STATE_DIR`,
+`SHUTDOWN_TIMEOUT_S`, `WEB_PORT` (default 8130), `NMOS_PORT` (default 3282, IS-05 on +1),
+`LOG_LEVEL`, and:
+
+| Variable | Meaning |
+| --- | --- |
+| `ENCODER_CONFIG_JSON` | The encoder document at start. Without it, the last `PUT` (saved as `STATE_DIR/encoder.json`), else no streams. |
+| `ENCODER_NAME` | The name in labels (`"<name> video"`, `"<name> audio <track id>"`); the document's `name` when unset. |
+| `ENCODER` | `auto` \| `nvenc` \| `cpu`: what a document's `video.encoder: auto` uses. |
+| `NMOS_SEED` | Seed of every id. Default `<host id>-enc-<name>`. |
+| `ENCODER_NMOS=off` | Tests: no NMOS node. |
+| `ENCODER_TEST_VIDEO_FLOW` | Tests: `<domain id>/<flow id>`, the video receiver's flow without IS-05. |
+| `ENCODER_TEST_AUDIO_FLOWS` | Tests: `<domain id>/<flow id>[,…]`, audio receivers 1, 2, … without IS-05. |
+
+The document (`GET`/`PUT /api/v1/config`; a `PUT` restarts only the streams whose settings
+changed, an invalid one is a `400 {"error": …}`):
+
+```json
+{
+  "name": "PGM HD",
+  "video": {
+    "codec": "h264", "width": 1920, "height": 1080, "rate": "50", "scan": "progressive",
+    "bitrate": 15000000, "gop_seconds": 1.0, "bframes": 0, "profile": "high", "level": "4.2",
+    "encoder": "auto", "preset": "veryfast", "tune": "zerolatency", "threads": 0,
+    "nvenc_preset": "p4", "nvenc_tune": "ull", "loss": { "hold_ms": 500, "then": "slate" }
+  },
+  "audio_tracks": [
+    { "id": "de", "codec": "aac", "layout": "stereo", "bitrate": 192000, "language": "deu", "label": "Deutsch",
+      "routes": [ { "receiver": 1, "channel": 1 }, { "receiver": 1, "channel": 2 } ] }
+  ]
+}
+```
+
+`video` may be `null`. Rasters 1920x1080, 1280x720, 3840x2160; interlaced is 1080 at rate 25
+or 29.97 (the frame rate: `"25"` is 1080i50, as the gateway's targets). Refused with a 400:
+HEVC `main10` (the encoder feeds 8-bit 4:2:0), H.264 `baseline` with B-frames or interlaced,
+a level that is not like `4.2`. Layouts: `mono`, `stereo`, `5.1` (AAC),
+`mono`, `stereo` (MP2), `302m-2|4|6|8` (302M). A missing key takes the gateway's egress default.
+
+Other routes: `GET /livez`, `GET /readyz`, `GET /api/v1/status` (`video {state, fps,
+bitrate_bps, codec_hw, codec_delay_ms, substitute, flow_id, sender_id, …}`, `audio [{id, state,
+flow_id, sender_id, substitute, …}]`), `GET /api/v1/info`, `GET /metrics` (`mxl_encoder_*`:
+`video_state`, `video_fps`, `video_bitrate_bps`, `codec_delay_ms`, `video_frames_total`,
+`video_substitute`, `video_substitute_frames_total`, `video_repeated_frames_total`,
+`video_idr_total`, `audio_aus_total{track}`, `audio_bitrate_bps{track}`,
+`audio_substitute{track}`, `write_errors_total{stream}`, process).
+
+NMOS: receivers `"<name> video"` (v210) and `"<name> audio 1…16"`; per stream a source, a coded
+flow (`video/H264`|`video/H265`, `audio/mpeg4-generic`|`audio/MPA`|`audio/smpte302m`, `bit_rate`
+in kbit/s, and the tag `urn:x-lm:coded/v1.0` with the same JSON string as the MXL flow) and an MXL sender whose active transport params carry `mxl_domain_id` and
+`mxl_flow_id`, tagged `urn:x-lm:internal: ["true"]` and `urn:x-lm:coded-stream/v1.0:
+["video"]` or `["audio:<track id>"]`.
+
+`mxl-coded-probe --domain <dir> --flow <id> [--seconds S] [--count N] [--decode] [--quiet]`
+prints an encoded flow's AUs (sequence, PTS, DTS, size, flags) as JSON lines and a summary;
+`--decode` decodes them with libavcodec. `tests/integration/encoder.sh` runs the encoder against
+`mxl-srt-flow-writer` and checks the flows with it.
+
+## Coded egress
+
+An egress channel with `"egress": {"source": "coded", …}` opens no encoder: it muxes encoded
+flows (written by `mxl-encoder`) into its TS. `source: "raw"` (the default) is the egress as
+before.
+
+```json
+"egress": {
+  "source": "coded",
+  "streams": [
+    { "receiver": "video" },
+    { "receiver": "audio-1", "pid": 257 },
+    { "receiver": "audio-2", "language": "fra", "label": "Commentaire" }
+  ],
+  "service_name": "CDN 2", "provider": "Livemotion", "pcr_ms": 40, "mux": "cbr", "pmt_pid": 4096, "video_pid": 256
+}
+```
+
+- `streams` is the TS order. `receiver`: `video` or `audio-<n>` (n 1…16), each a coded receiver
+  of the channel. PIDs default to `video_pid` for the video and `video_pid + 1 + i` for the i-th
+  audio stream (0-based, in `streams` order). `language` overrides the flow tag's (ISO 639
+  descriptor); `label` is accepted and shown in the status, but MPEG-TS has no standard
+  descriptor for it, so it is not in the TS.
+- Codecs from the flow tags: H.264 (0x1B), HEVC (0x24), AAC in ADTS (0x0F), MPEG-1 Layer II
+  (0x03/0x04, FFmpeg's choice), SMPTE 302M (0x06 with registration `BSSD`).
+- One reader thread per stream (its own MXL instance) puts the access units together; the mux
+  writes time T once every stream that is up has passed T, or after 200 ms. PTS/DTS are the
+  AUs' TAI times on the 90 kHz clock (zero 2 s before the channel started). A reader that opens
+  a flow skips its history and starts at a sync point at most 300 ms old.
+- CBR `muxrate`, per stream from its tag: AUs/s × ⌈(1.05 × bitrate / 8 / AUs/s + PES header)
+  / 184⌉ × 188 × 8 (PES header 19 bytes video, 14 audio; AUs/s the video frame rate, AAC
+  46.875, MP2 41.667, 302M 50), summed, plus PAT/PMT/SDT (22 packets/s) and a PCR packet every
+  `pcr_ms`, × 1.02 (`codedMuxrate`, the channel status shows it as `muxrate`). The TS (and its
+  continuity counters) start again only when the streams change (codec, raster, a stream that
+  becomes known, for 1 s) or the total bitrate rises; a lower bitrate keeps the muxrate (more
+  null packets). The first TS waits up to 3 s for all streams. A stream re-routed to a flow of
+  another layout is dropped until then. Codecs the mux cannot carry are left out.
+- A stream without an AU for 500 ms is lost (`coded_input_lost {channel, stream}`, back:
+  `coded_input_back`, metric `mxl_srt_gateway_egress_coded_input_up{channel,stream}`): the TS
+  and the SRT session go on with the others. A flow that is removed or replaced (encoder
+  stopped, settings changed) is opened again and resumes at its next sync point (the next IDR).
+- When nothing can be written for 250 ms (every input lost), the TS goes on at the muxrate:
+  the last PAT, PMT and SDT again (every 100/500 ms, continuity counters carried on), PCR-only
+  packets every `pcr_ms` with the PCR running on, and null packets (`coded_fill_start`,
+  `fill_bytes` in the status). The first sync point afterwards starts a new TS
+  (`coded_mux_rebase`: PCR from its time, every PID with the discontinuity indicator), so the
+  outage is never sent as a burst.
+- Status: `source` and `coded: [{receiver, state (unrouted|waiting|up|lost), flow, domain,
+  codec, pid, language, label, bitrate, in_mux, aus, dropped, reopens, overruns, gaps}]` in
+  `GET /api/v1/channels/:id/status`.
+- NMOS: per coded channel the receivers `"<label> coded video"` (`video/H264`, `video/H265`)
+  and `"<label> coded audio <n>"`, n 1…16 (`audio/mpeg4-generic`, `audio/MPA`,
+  `audio/smpte302m`), MXL transport, tagged `urn:x-lm:internal`. An IS-05 activation's
+  `mxl_domain_id`/`mxl_flow_id` connect them. The raw receivers stay.
+- Without IS-05 (tests, tools): `POST /api/v1/channels/:id/coded-route` with
+  `{"receiver": "audio-1", "domain_id": "…", "flow_id": "…", "active": true}`. Routes are kept in
+  `STATE_DIR/routes.json` like the raw ones.
+
+`tests/integration/coded_egress.sh` runs two encoders and two coded channels into
+srt-live-transmit recorders and checks the TS with ffprobe/ffmpeg.
 
 ## Layout
 

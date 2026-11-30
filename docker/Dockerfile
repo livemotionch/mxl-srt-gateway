@@ -16,11 +16,13 @@ COPY web/ ./
 RUN npm run build
 
 FROM ${CUDA_IMAGE} AS build
-ARG MXL_REF=218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7
+ARG MXL_REF=ce5ac2bffa5d4cc14e1202d5a1ccca3b68f67ca3
 ARG NMOS_CPP_REF=fe303849527394b03bdedc8f161f377fe458bb62
 ARG SRT_REF=v1.5.4
 ARG FFMPEG_REF=n7.1.5
 ARG NVCODEC_REF=n12.2.72.0
+# Empty: MXL's own choice (x86-64-v3, AVX2). x86-64-v2 for hosts without AVX (some VMs).
+ARG MXL_TARGET_ARCH=
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential cmake ninja-build git pkg-config curl zip unzip tar ca-certificates \
@@ -51,6 +53,7 @@ RUN cmake -S /tmp/mxl -B /tmp/mxl/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_TESTS=OFF -DBUILD_TOOLS=OFF -DBUILD_UTILS=OFF -DBUILD_DOCS=OFF \
         -DMXL_ENABLE_FABRICS_OFI=OFF \
+        ${MXL_TARGET_ARCH:+-DMXL_TARGET_ARCH=${MXL_TARGET_ARCH}} \
         -DCMAKE_INSTALL_PREFIX=/opt/mxl \
     && cmake --build /tmp/mxl/build -j"$(nproc)" \
     && cmake --install /tmp/mxl/build
@@ -101,8 +104,8 @@ RUN cmake -S /src -B /src/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     && cmake --build /src/build -j"$(nproc)" \
     && /src/build/unit-tests
 
-FROM ubuntu:24.04 AS runtime
-ARG MXL_REF=218ddaa0a08c12ffe75fc475ae65aa3d9eef16d7
+# Shared by both images: the runtime libraries.
+FROM ubuntu:24.04 AS runtime-base
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates curl \
         libcpprest2.10 libboost-chrono1.83.0t64 libboost-thread1.83.0 \
@@ -112,18 +115,37 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 COPY --from=build /opt/mxl/lib/ /usr/local/lib/
 COPY --from=build /tmp/mxl/build/vcpkg_installed/x64-linux/lib/ /usr/local/lib/
 COPY --from=build /usr/local/lib/ /usr/local/lib/
-COPY --from=build /src/build/mxl-srt-gateway /usr/local/bin/mxl-srt-gateway
-COPY --from=build /src/build/mxl-srt-flow-writer /usr/local/bin/mxl-srt-flow-writer
-COPY --from=build /src/build/mxl-srt-flow-verify /usr/local/bin/mxl-srt-flow-verify
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
-LABEL io.dmf.mxl.revision="${MXL_REF}"
-LABEL org.opencontainers.image.title="mxl-srt-gateway"
-LABEL org.opencontainers.image.source="https://github.com/LeeO86/mxl-srt-gateway"
-LABEL org.opencontainers.image.licenses="GPL-2.0-or-later"
 RUN ldconfig \
     && if ! getent passwd 1000 >/dev/null; then \
          useradd --uid 1000 --no-create-home --shell /usr/sbin/nologin srtgw; \
        fi
+
+# mxl-encoder (docker build --target encoder-runtime): encodes raw MXL flows once into encoded
+# MXL event flows. mxl-coded-probe reads them (--decode checks they decode).
+FROM runtime-base AS encoder-runtime
+ARG MXL_REF=ce5ac2bffa5d4cc14e1202d5a1ccca3b68f67ca3
+COPY --from=build /src/build/mxl-encoder /usr/local/bin/mxl-encoder
+COPY --from=build /src/build/mxl-coded-probe /usr/local/bin/mxl-coded-probe
+LABEL io.dmf.mxl.revision="${MXL_REF}"
+LABEL org.opencontainers.image.title="mxl-encoder"
+LABEL org.opencontainers.image.source="https://github.com/LeeO86/mxl-srt-gateway"
+LABEL org.opencontainers.image.licenses="GPL-2.0-or-later"
+USER 1000:1000
+EXPOSE 8130/tcp 3282/tcp 3283/tcp
+ENTRYPOINT ["/usr/local/bin/mxl-encoder"]
+
+# mxl-srt-gateway: the default target (last stage).
+FROM runtime-base AS runtime
+ARG MXL_REF=ce5ac2bffa5d4cc14e1202d5a1ccca3b68f67ca3
+COPY --from=build /src/build/mxl-srt-gateway /usr/local/bin/mxl-srt-gateway
+COPY --from=build /src/build/mxl-srt-flow-writer /usr/local/bin/mxl-srt-flow-writer
+COPY --from=build /src/build/mxl-srt-flow-verify /usr/local/bin/mxl-srt-flow-verify
+COPY --from=build /src/build/mxl-coded-probe /usr/local/bin/mxl-coded-probe
+LABEL io.dmf.mxl.revision="${MXL_REF}"
+LABEL org.opencontainers.image.title="mxl-srt-gateway"
+LABEL org.opencontainers.image.source="https://github.com/LeeO86/mxl-srt-gateway"
+LABEL org.opencontainers.image.licenses="GPL-2.0-or-later"
 USER 1000:1000
 EXPOSE 8120/tcp 3272/tcp 3273/tcp
 ENTRYPOINT ["/usr/local/bin/mxl-srt-gateway"]

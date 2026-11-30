@@ -41,6 +41,10 @@ set(SRTGW_CORE_SOURCES
     src/nmos/ids.cpp
     src/ops/metrics.cpp
     src/ops/widgets.cpp
+    src/coded/au.cpp
+    src/coded/interleave.cpp
+    src/coded/tsfill.cpp
+    src/encoder/document.cpp
 )
 
 add_library(srtgw-core STATIC ${SRTGW_CORE_SOURCES})
@@ -48,20 +52,36 @@ target_include_directories(srtgw-core PUBLIC src third_party)
 target_link_libraries(srtgw-core PUBLIC Threads::Threads)
 target_compile_options(srtgw-core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
+pkg_check_modules(FFMPEG IMPORTED_TARGET libavformat libavcodec libavfilter libavutil libswresample libswscale)
+pkg_check_modules(SRT IMPORTED_TARGET srt)
+find_package(mxl CONFIG)
+
+# MXL domains, flows and encoded flows (src/coded). Without MXL the writers are no-ops.
+add_library(srtgw-mxl STATIC
+    src/mxl/domain.cpp
+    src/coded/flow.cpp
+)
+target_include_directories(srtgw-mxl PUBLIC src third_party)
+target_link_libraries(srtgw-mxl PUBLIC srtgw-core)
+target_compile_options(srtgw-mxl PRIVATE -Wall -Wextra -Wno-unused-parameter)
+if(mxl_FOUND)
+    target_link_libraries(srtgw-mxl PUBLIC mxl::mxl)
+    target_compile_definitions(srtgw-mxl PUBLIC SRTGW_WITH_MXL=1)
+else()
+    target_compile_definitions(srtgw-mxl PUBLIC SRTGW_WITH_MXL=0)
+endif()
+
 if(SRTGW_BUILD_TESTS)
     enable_testing()
     add_executable(unit-tests
         tests/unit/test_main.cpp
         tests/unit/test_logic.cpp
+        tests/unit/test_coded.cpp
     )
-    target_link_libraries(unit-tests PRIVATE srtgw-core)
+    target_link_libraries(unit-tests PRIVATE srtgw-mxl)
     target_compile_options(unit-tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME unit-tests COMMAND unit-tests)
 endif()
-
-pkg_check_modules(FFMPEG IMPORTED_TARGET libavformat libavcodec libavfilter libavutil libswresample libswscale)
-pkg_check_modules(SRT IMPORTED_TARGET srt)
-find_package(mxl CONFIG)
 
 set(SRTGW_HAVE_MEDIA FALSE)
 if(FFMPEG_FOUND AND SRT_FOUND)
@@ -72,15 +92,16 @@ if(SRTGW_HAVE_MEDIA)
     add_library(srtgw-media STATIC
         src/srt/socket.cpp
         src/media/engine.cpp
+        src/media/encode.cpp
+        src/media/coded_egress.cpp
         src/media/cuda_convert.cpp
-        src/mxl/domain.cpp
         src/channel/runtime.cpp
         src/ops/httpserver.cpp
         src/ops/api.cpp
         src/nmos/node.cpp
     )
     target_include_directories(srtgw-media PUBLIC src third_party ${CMAKE_CURRENT_BINARY_DIR}/generated)
-    target_link_libraries(srtgw-media PUBLIC srtgw-core PkgConfig::FFMPEG PkgConfig::SRT)
+    target_link_libraries(srtgw-media PUBLIC srtgw-mxl PkgConfig::FFMPEG PkgConfig::SRT)
     target_compile_options(srtgw-media PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
     # v210 <-> NV12/P010 kernels for the NVDEC and NVENC paths. Clang compiles them
@@ -112,12 +133,6 @@ if(SRTGW_HAVE_MEDIA)
         target_link_libraries(srtgw-media PUBLIC ${CMAKE_DL_LIBS})
     else()
         message(STATUS "v210 CUDA kernels disabled (clang or ffnvcodec headers missing): CPU conversion only")
-    endif()
-    if(mxl_FOUND)
-        target_link_libraries(srtgw-media PUBLIC mxl::mxl)
-        target_compile_definitions(srtgw-media PUBLIC SRTGW_WITH_MXL=1)
-    else()
-        target_compile_definitions(srtgw-media PUBLIC SRTGW_WITH_MXL=0)
     endif()
 
     set(WEBUI_SOURCES
@@ -195,7 +210,21 @@ if(SRTGW_HAVE_MEDIA)
         target_compile_definitions(mxl-srt-gateway PRIVATE SRTGW_HAS_UI=1)
     endif()
 
+    # mxl-encoder: the egress encode path as its own process, writing encoded MXL flows.
+    add_executable(mxl-encoder
+        src/encoder/main.cpp
+        src/encoder/service.cpp
+        src/encoder/nmos_node.cpp
+    )
+    target_include_directories(mxl-encoder PRIVATE src third_party ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    target_link_libraries(mxl-encoder PRIVATE srtgw-media)
+    target_compile_options(mxl-encoder PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
     if(mxl_FOUND)
+        add_executable(mxl-coded-probe tests/tools/coded_probe.cpp)
+        target_link_libraries(mxl-coded-probe PRIVATE srtgw-media)
+        target_compile_options(mxl-coded-probe PRIVATE -Wall -Wextra -Wno-unused-parameter)
+        install(TARGETS mxl-encoder mxl-coded-probe RUNTIME DESTINATION bin)
         add_executable(mxl-srt-flow-writer tests/tools/flow_writer.cpp)
         target_link_libraries(mxl-srt-flow-writer PRIVATE srtgw-media)
         add_executable(mxl-srt-flow-verify tests/tools/flow_verify.cpp)
@@ -221,7 +250,7 @@ if(SRTGW_HAVE_MEDIA)
         # node.cpp lives in the static library, so the switch has to be set there.
         target_compile_definitions(srtgw-media PUBLIC SRTGW_WITH_NMOS=1)
         target_link_libraries(srtgw-media PUBLIC nmos-cpp::nmos-cpp)
-        set_source_files_properties(src/nmos/node.cpp PROPERTIES
+        set_source_files_properties(src/nmos/node.cpp src/encoder/nmos_node.cpp PROPERTIES
             CXX_STANDARD 17
             CXX_STANDARD_REQUIRED ON
             COMPILE_OPTIONS "-w")

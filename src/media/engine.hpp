@@ -24,6 +24,25 @@ struct TrackStatus
     bool missing = false;
 };
 
+// Coded egress: one TS stream's input (a coded receiver's encoded flow).
+struct CodedStreamStatus
+{
+    std::string receiver;
+    std::string state = "unrouted"; // unrouted | waiting | up | lost
+    std::string flowId;
+    std::string codec;
+    std::string language;
+    std::string label;
+    int pid = 0;
+    std::int64_t bitrate = 0;
+    bool inMux = false;
+    std::uint64_t aus = 0;     // written into the TS
+    std::uint64_t dropped = 0; // not written: before a sync point, late, not in the TS
+    std::uint64_t reopens = 0;
+    std::uint64_t overruns = 0;
+    std::uint64_t gaps = 0;
+};
+
 struct PipelineStatus
 {
     std::string state = "idle";
@@ -73,6 +92,11 @@ struct PipelineStatus
     std::string request;
     // The main link's failed connect attempts (caller and rendezvous).
     ConnectFailure connectFailure;
+    // Egress source "coded": its streams in TS order, the CBR muxrate (0: VBR or no TS yet) and
+    // the bytes the filler sent while every input was lost.
+    std::vector<CodedStreamStatus> coded;
+    std::int64_t codedMuxrate = 0;
+    std::uint64_t codedFillBytes = 0;
 };
 
 struct FlowRoute
@@ -126,8 +150,12 @@ class EgressPipeline
 public:
     using DomainFn = std::function<std::shared_ptr<MxlDomain>(std::string const& domainId, bool* mirror)>;
     using RouteFn = std::function<FlowRoute(bool video)>;
+    // Coded egress: the activation of a coded receiver ("video", "audio-<n>"), and the directory
+    // of an MXL domain by id (empty when unknown).
+    using CodedRouteFn = std::function<FlowRoute(std::string const& receiver)>;
+    using DomainPathFn = std::function<std::string(std::string const& domainId)>;
 
-    EgressPipeline(ChannelConfig config, std::string encoder, DomainFn domains, RouteFn routes);
+    EgressPipeline(ChannelConfig config, std::string encoder, DomainFn domains, RouteFn routes, CodedRouteFn codedRoutes = {}, DomainPathFn domainPaths = {});
     ~EgressPipeline();
     void start();
     void stop();
@@ -138,11 +166,15 @@ public:
 
 private:
     void run();
+    // egress.source "coded": muxes the coded receivers' flows (src/media/coded_egress.cpp).
+    void runCoded(class SrtLink& primary, class SrtLink& duplicate);
 
     ChannelConfig config_;
     std::string encoderPref_;
     DomainFn domains_;
     RouteFn routes_;
+    CodedRouteFn codedRoutes_;
+    DomainPathFn domainPaths_;
     std::atomic<bool> stop_{false};
     mutable std::mutex statusMu_;
     PipelineStatus status_;

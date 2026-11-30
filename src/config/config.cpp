@@ -7,6 +7,8 @@
 #include "version.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <set>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -503,6 +505,42 @@ void validateConfig(Config const& config)
             {
                 error += channel.id + " mux mode must be cbr or vbr; ";
             }
+            if (!oneOf(channel.egress.source, {"raw", "coded"}))
+            {
+                error += channel.id + " egress.source must be raw or coded; ";
+            }
+            std::set<std::string> receivers;
+            std::set<int> pids;
+            for (std::size_t i = 0; i < channel.egress.streams.size(); ++i)
+            {
+                auto const& stream = channel.egress.streams[i];
+                if (codedReceiverIndex(stream.receiver) < 0)
+                {
+                    error += channel.id + " egress.streams receiver must be video or audio-1 … audio-16 (" + stream.receiver + "); ";
+                }
+                else if (!receivers.insert(stream.receiver).second)
+                {
+                    error += channel.id + " egress.streams has receiver " + stream.receiver + " twice; ";
+                }
+                // The explicit PID or the default one (video_pid, video_pid + 1 + i).
+                int const pid = codedStreamPid(channel.egress, i);
+                if (pid < 16 || pid > 8190 || pid == channel.egress.pmtPid)
+                {
+                    error += channel.id + " egress.streams " + stream.receiver + " pid " + std::to_string(pid) + " must be 16-8190 and not the PMT PID; ";
+                }
+                if (!stream.language.empty() && stream.language.size() != 3)
+                {
+                    error += channel.id + " egress.streams language must be an ISO 639-2 code; ";
+                }
+                if (codedReceiverIndex(stream.receiver) >= 0 && !pids.insert(codedStreamPid(channel.egress, i)).second)
+                {
+                    error += channel.id + " egress.streams PIDs collide; ";
+                }
+            }
+            if (channel.egress.source == "coded" && channel.egress.streams.empty())
+            {
+                error += channel.id + " egress.streams is empty (source coded); ";
+            }
         }
         if (!channel.decoder.empty() && !oneOf(channel.decoder, {"auto", "nvdec", "cpu"}))
         {
@@ -848,6 +886,27 @@ std::string channelToJson(ChannelConfig const& channel, bool includeSecrets)
     obj["decoder"] = picojson::value(channel.decoder);
     obj["encoder"] = picojson::value(channel.encoder);
     picojson::object egress;
+    egress["source"] = picojson::value(channel.egress.source);
+    picojson::array streams;
+    for (auto const& stream : channel.egress.streams)
+    {
+        picojson::object item;
+        item["receiver"] = picojson::value(stream.receiver);
+        if (stream.pid != 0)
+        {
+            item["pid"] = picojson::value(static_cast<double>(stream.pid));
+        }
+        if (!stream.language.empty())
+        {
+            item["language"] = picojson::value(stream.language);
+        }
+        if (!stream.label.empty())
+        {
+            item["label"] = picojson::value(stream.label);
+        }
+        streams.emplace_back(item);
+    }
+    egress["streams"] = picojson::value(streams);
     egress["codec"] = picojson::value(channel.egress.codec);
     egress["bitrate"] = picojson::value(static_cast<double>(channel.egress.bitrate));
     egress["gop_seconds"] = picojson::value(channel.egress.gopSeconds);
@@ -964,6 +1023,24 @@ ChannelConfig channelFromJson(std::string const& text, ChannelConfig const* prev
     if (json::has(root, "egress"))
     {
         auto const egress = *json::field(root, "egress");
+        channel.egress.source = json::fieldString(egress, "source", channel.egress.source);
+        if (json::has(egress, "streams"))
+        {
+            channel.egress.streams.clear();
+            auto const streams = json::field(egress, "streams");
+            if (streams && streams->is<picojson::array>())
+            {
+                for (auto const& item : streams->get<picojson::array>())
+                {
+                    CodedStreamConfig stream;
+                    stream.receiver = json::fieldString(item, "receiver", "");
+                    stream.pid = json::fieldInt(item, "pid", 0);
+                    stream.language = json::fieldString(item, "language", "");
+                    stream.label = json::fieldString(item, "label", "");
+                    channel.egress.streams.push_back(stream);
+                }
+            }
+        }
         channel.egress.codec = json::fieldString(egress, "codec", channel.egress.codec);
         channel.egress.bitrate = json::fieldInt(egress, "bitrate", channel.egress.bitrate);
         channel.egress.gopSeconds = json::fieldDouble(egress, "gop_seconds", channel.egress.gopSeconds);
@@ -1117,5 +1194,65 @@ std::string infoJson(Config const& config)
     obj["host_address"] = picojson::value(config.hostAddress);
     obj["config_file"] = picojson::value(config.configFile);
     return picojson::value(obj).serialize();
+}
+int codedReceiverIndex(std::string const& receiver)
+{
+    if (receiver == "video")
+    {
+        return 0;
+    }
+    if (receiver.rfind("audio-", 0) == 0 && receiver.size() > 6 && receiver.size() <= 8)
+    {
+        int n = 0;
+        for (char c : receiver.substr(6))
+        {
+            if (c < '0' || c > '9')
+            {
+                return -1;
+            }
+            n = n * 10 + (c - '0');
+        }
+        return n >= 1 && n <= 16 && receiver[6] != '0' ? n : -1;
+    }
+    return -1;
+}
+
+int codedStreamPid(EgressSettings const& egress, std::size_t index)
+{
+    if (index >= egress.streams.size())
+    {
+        return 0;
+    }
+    auto const& stream = egress.streams[index];
+    if (stream.pid > 0)
+    {
+        return stream.pid;
+    }
+    if (stream.receiver == "video")
+    {
+        return egress.videoPid;
+    }
+    int audioIndex = 0;
+    for (std::size_t i = 0; i < index; ++i)
+    {
+        audioIndex += egress.streams[i].receiver == "video" ? 0 : 1;
+    }
+    return egress.videoPid + 1 + audioIndex;
+}
+
+std::int64_t codedMuxrate(std::vector<CodedRate> const& streams, int pcrMs)
+{
+    double bits = 0;
+    for (auto const& stream : streams)
+    {
+        double const aus = stream.ausPerSecond > 0 ? stream.ausPerSecond : 50.0;
+        double const auBytes = static_cast<double>(std::max<std::int64_t>(0, stream.bitrate)) / 8.0 / aus;
+        double const header = stream.video ? 19.0 : 14.0;
+        double const packets = std::ceil((auBytes * 1.05 + header) / 184.0);
+        bits += aus * packets * 188.0 * 8.0;
+    }
+    bits += 22.0 * 188.0 * 8.0;
+    bits += 1000.0 / std::max(10, pcrMs) * 188.0 * 8.0;
+    return static_cast<std::int64_t>(std::ceil(bits * 1.02));
 }
 } // namespace srtgw

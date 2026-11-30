@@ -53,6 +53,11 @@ std::string NmosIds::audioReceiver(ChannelConfig const& channel) const
     return child(node, "ch/" + channel.id + "/audio/receiver");
 }
 
+std::string NmosIds::codedReceiver(ChannelConfig const& channel, std::string const& receiver) const
+{
+    return child(node, "ch/" + channel.id + "/coded/" + receiver + "/receiver");
+}
+
 NmosIds makeNmosIds(std::string const& seed)
 {
     NmosIds ids;
