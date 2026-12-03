@@ -97,12 +97,14 @@ RUN git init /tmp/ffmpeg \
 
 COPY . /src
 COPY --from=webui /web/dist /src/web/dist
+# UNIT_TESTS=0 skips the unit tests (Livemotion's image builds: build and a smoke test only).
+ARG UNIT_TESTS=1
 RUN cmake -S /src -B /src/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_PREFIX_PATH="/opt/mxl;/tmp/mxl/build/vcpkg_installed/x64-linux;/usr/local" \
         -DSRTGW_WITH_NMOS=ON -DNMOS_CPP_DIR=/opt/nmos-cpp/Development \
         -DSRTGW_USE_PREBUILT_WEBUI=ON \
     && cmake --build /src/build -j"$(nproc)" \
-    && /src/build/unit-tests
+    && if [ "${UNIT_TESTS}" = 1 ]; then /src/build/unit-tests; fi
 
 # Shared by both images: the runtime libraries.
 FROM ubuntu:24.04 AS runtime-base
