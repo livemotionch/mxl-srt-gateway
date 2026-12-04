@@ -388,7 +388,7 @@ void EncoderNode::start()
                     if (document.video)
                     {
                         auto const v = *document.video;
-                        auto const signature = document.name + "|" + videoJson(v);
+                        auto const signature = document.name + "|" + videoJson(v, false);
                         wanted["video"] = {signature, [&, v](StreamIds const& s) {
                                                auto const format = targetFormat(v);
                                                nmos::rational const rate{format.rate.num, format.rate.den};
@@ -422,7 +422,7 @@ void EncoderNode::start()
                     }
                     for (auto const& track : document.audioTracks)
                     {
-                        auto const signature = document.name + "|" + trackJson(track);
+                        auto const signature = document.name + "|" + trackJson(track, false);
                         wanted["audio:" + track.id] = {signature, [&, track](StreamIds const& s) {
                                                            auto const text = document.name + " audio " + track.id;
                                                            int const channels = trackChannels(track.layout);

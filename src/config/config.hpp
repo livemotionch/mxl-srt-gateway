@@ -113,6 +113,10 @@ struct ChannelConfig
     // Ingest: an audio error beyond this (against the video's timeline) is re-anchored at once
     // instead of slewed (SPECIFICATION.md §5.4).
     int avResyncMs = 40;
+    // A/V sync contract v1 (`av`): stamp the ingest's video / audio this much later (0-1000 ms).
+    // Applied live: not part of the channel's restart signature (channelSignature).
+    double avVideoDelayMs = 0.0;
+    double avAudioDelayMs = 0.0;
     std::vector<AudioOutput> audioOutputs;
     std::string decoder;
     std::string encoder;
@@ -183,6 +187,8 @@ std::map<std::string, std::string> environmentValues();
 void readConfigFile(std::string const& path, std::map<std::string, std::string>* globals, std::string* channelsJson);
 
 std::string channelToJson(ChannelConfig const& channel, bool includeSecrets);
+// What restarts a running channel when it changes: the channel document without `av` (applied live).
+std::string channelSignature(ChannelConfig const& channel);
 ChannelConfig channelFromJson(std::string const& json, ChannelConfig const* previous);
 std::string configToJson(LoadedConfig const& loaded, bool includeSecrets);
 std::string configToEnv(Config const& config);

@@ -235,7 +235,7 @@ bool ChannelManager::ready() const
 void ChannelManager::launch(ChannelConfig const& channel)
 {
     Slot slot;
-    slot.signature = channelToJson(channel, true);
+    slot.signature = channelSignature(channel);
     auto const config = store_.config();
     if (channel.direction == "ingest")
     {
@@ -342,13 +342,18 @@ void ChannelManager::supervise()
             for (auto it = slots_.begin(); it != slots_.end();)
             {
                 auto const found = wanted.find(it->first);
-                if (found == wanted.end() || channelToJson(found->second, true) != it->second.signature)
+                if (found == wanted.end() || channelSignature(found->second) != it->second.signature)
                 {
                     removed.push_back(std::move(it->second));
                     it = slots_.erase(it);
                 }
                 else
                 {
+                    // `av` alone changed: the running pipeline takes it live (A/V sync contract v1).
+                    if (it->second.ingest)
+                    {
+                        it->second.ingest->setAvDelay(found->second.avVideoDelayMs, found->second.avAudioDelayMs);
+                    }
                     wanted.erase(found);
                     ++it;
                 }
@@ -473,6 +478,44 @@ std::string ChannelManager::statusJson() const
     }
     out << "]}";
     return out.str();
+}
+
+std::string ChannelManager::avEntryJson(ChannelConfig const& channel) const
+{
+    AvDelayPlan plan = planAvDelay(channel.avVideoDelayMs, channel.avAudioDelayMs, channel.target.rate.num, channel.target.rate.den);
+    double videoMs = channel.avVideoDelayMs;
+    double audioMs = channel.avAudioDelayMs;
+    std::string state = "pending";
+    {
+        std::lock_guard const lock{mu_};
+        auto const it = slots_.find(channel.id);
+        if (it != slots_.end() && it->second.ingest)
+        {
+            double runningVideo = 0;
+            double runningAudio = 0;
+            auto const running = it->second.ingest->avDelay(&runningVideo, &runningAudio);
+            if (runningVideo == videoMs && runningAudio == audioMs)
+            {
+                plan = running;
+                state = "ok";
+            }
+        }
+    }
+    std::ostringstream out;
+    out << "{\"id\":\"" << jsonEscape(channel.id) << "\",\"direction\":\"input\",\"video_delay_ms\":" << videoMs << ",\"audio_delay_ms\":" << audioMs
+        << ",\"applied\":{\"video_frames\":" << plan.videoFrames << ",\"audio_samples\":" << plan.audioSamples << ",\"video_ms\":" << plan.videoMs
+        << ",\"audio_ms\":" << plan.audioMs << "},\"state\":\"" << state << "\",\"error\":null}";
+    return out.str();
+}
+
+void ChannelManager::applyAv(std::string const& id, double videoDelayMs, double audioDelayMs)
+{
+    std::lock_guard const lock{mu_};
+    auto const it = slots_.find(id);
+    if (it != slots_.end() && it->second.ingest)
+    {
+        it->second.ingest->setAvDelay(videoDelayMs, audioDelayMs);
+    }
 }
 
 std::string ChannelManager::channelJson(std::string const& id, bool wrapped) const
@@ -647,6 +690,13 @@ ProcessMetrics ChannelManager::metrics() const
         item.encodeLatencySum = status.encodeLatencySum;
         item.encodeLatencyBuckets = status.latencyBuckets;
         item.failoverActive = status.failover ? 1 : 0;
+        if (slot.second.ingest)
+        {
+            auto const plan = slot.second.ingest->avDelay();
+            item.hasAv = true;
+            item.avVideoDelayMs = plan.videoMs;
+            item.avAudioDelayMs = plan.audioMs;
+        }
         item.decoder = status.decoder;
         item.encoder = status.encoder;
         item.sourceFormat = status.sourceFormat;

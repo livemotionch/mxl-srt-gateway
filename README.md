@@ -212,6 +212,35 @@ resampling correction, averaged over about a minute from 10 s after the
 alignment (+: the source audio runs fast against TAI). The other thresholds
 are fixed (`SPECIFICATION.md` §5.4).
 
+### A/V delays (A/V sync contract v1)
+
+An ingest channel's `av: {"video_delay_ms": 0, "audio_delay_ms": 0}` (each 0 to 1000) stamps
+that path that much later than the arrival-based stamp, so a source whose picture or sound
+comes early can be lined up with the rest of a production. The video moves in whole frames of
+the target rate, rounded up; the excess goes to the audio, so the A/V difference stays exact to
+the sample (50p, video 30 ms: 2 frames = 40 ms, audio 10 ms). The writer keeps writing at real
+time and shows older content: the video is the frame that many frames earlier, the audio is
+queued that much longer. `audio_offset_ms` still adds to it.
+
+`av` is applied live: a change does not restart the channel (it is not part of the channel's
+restart signature); the changed path has one short discontinuity (a frozen or skipped frame,
+some silence or a skip of audio). It comes from the channel document (POST/PUT of a channel,
+`SRTGW_CHANNELS_JSON`) and from:
+
+```
+GET /api/v1/av
+→ {"version": 1, "channels": [{"id": "cam1", "direction": "input", "video_delay_ms": 30, "audio_delay_ms": 0,
+    "applied": {"video_frames": 2, "audio_samples": 480, "video_ms": 40, "audio_ms": 10},
+    "state": "ok", "error": null}]}
+PUT /api/v1/av/{id}  {"video_delay_ms": 30, "audio_delay_ms": 0}   (a missing key keeps its value)
+→ 200 the entry; 404 unknown channel; 422 not 0-1000, or an egress channel
+```
+
+`{id}` is the channel id (URL-encoded). The values are saved in the channel document.
+`state` is `pending` while the channel is not running. Egress channels have no delays and are
+not listed. `/metrics` has `mxl_srt_gateway_av_delay_ms{channel,essence="video"|"audio"}`, the
+applied delays (after rounding), and the log has `av_delay` on each change.
+
 `codec_delay_ms` (channel status and `mxl_srt_gateway_codec_delay_ms`) is the
 video codec delay, smoothed over about 20 frames: on ingest from a packet's
 arrival to its decoded (and adapted) picture, on egress from a frame into the
@@ -369,14 +398,24 @@ changed, an invalid one is a `400 {"error": …}`):
     "codec": "h264", "width": 1920, "height": 1080, "rate": "50", "scan": "progressive",
     "bitrate": 15000000, "gop_seconds": 1.0, "bframes": 0, "profile": "high", "level": "4.2",
     "encoder": "auto", "preset": "veryfast", "tune": "zerolatency", "threads": 0,
-    "nvenc_preset": "p4", "nvenc_tune": "ull", "loss": { "hold_ms": 500, "then": "slate" }
+    "nvenc_preset": "p4", "nvenc_tune": "ull", "loss": { "hold_ms": 500, "then": "slate" },
+    "delay_ms": 0
   },
   "audio_tracks": [
     { "id": "de", "codec": "aac", "layout": "stereo", "bitrate": 192000, "language": "deu", "label": "Deutsch",
-      "routes": [ { "receiver": 1, "channel": 1 }, { "receiver": 1, "channel": 2 } ] }
+      "routes": [ { "receiver": 1, "channel": 1 }, { "receiver": 1, "channel": 2 } ], "delay_ms": 0 }
   ]
 }
 ```
+
+`video.delay_ms` and `audio_tracks[i].delay_ms` (0 to 1000, default 0; A/V sync contract v1)
+read that stream later by as much: the video the grain that many frames earlier (rounded up to
+whole frames of the video rate; the excess goes to every audio track), the audio that many
+samples earlier. The AUs keep the PTS of the undelayed read, so a delayed stream carries older
+content at the same output time and a mux by PTS carries the shift. A `PUT` that changes only
+delays applies live, without restarting a stream (one discontinuity on that stream). A delay the
+MXL history cannot hold (delay + 3 grains > `MXL_HISTORY_DURATION_MS`, default 1000: at most
+940 ms at 50p) is a `422 {"error": …}`, and the document stays as it was.
 
 `video` may be `null`. Rasters 1920x1080, 1280x720, 3840x2160; interlaced is 1080 at rate 25
 or 29.97 (the frame rate: `"25"` is 1080i50, as the gateway's targets). Refused with a 400:
@@ -390,7 +429,8 @@ flow_id, sender_id, substitute, …}]`), `GET /api/v1/info`, `GET /metrics` (`mx
 `video_state`, `video_fps`, `video_bitrate_bps`, `codec_delay_ms`, `video_frames_total`,
 `video_substitute`, `video_substitute_frames_total`, `video_repeated_frames_total`,
 `video_idr_total`, `audio_aus_total{track}`, `audio_bitrate_bps{track}`,
-`audio_substitute{track}`, `write_errors_total{stream}`, process).
+`audio_substitute{track}`, `write_errors_total{stream}`, `av_delay_ms{stream}` (`video`,
+`audio:<track id>`: the applied read delay), process).
 
 NMOS: receivers `"<name> video"` (v210) and `"<name> audio 1…16"`; per stream a source, a coded
 flow (`video/H264`|`video/H265`, `audio/mpeg4-generic`|`audio/MPA`|`audio/smpte302m`, `bit_rate`

@@ -289,6 +289,13 @@ https://github.com/LeeO86/mxl-multiviewer/blob/main/docs/mxl-interlaced.md
   B-frames, NVENC's frames in flight, decoder reordering, NVDEC's queue) are
   carried by the timestamps: they add latency, not an A/V offset, and are
   reported per channel as `codec_delay_ms`.
+- A/V sync contract v1: `av: {video_delay_ms, audio_delay_ms}` (0 to 1000 each)
+  stamps that path later: the synchroniser chooses the frame for the output
+  time minus the video delay (whole frames, rounded up; the excess goes to the
+  audio) and the audio is lined up that much later; a change moves the queued
+  audio at once (silence inserted or its head dropped). Applied live
+  (`GET /api/v1/av`, `PUT /api/v1/av/{id}`, or the channel document; `av` is
+  not part of the restart signature). Egress channels have none.
 - Loss of signal: hold the last frame for `hold_ms` (default 500), then black or
   slate (configurable, slate shows the channel label and "NO SIGNAL"); audio goes
   to silence. **The MXL flows keep running** at TAI; NMOS state does not change.
@@ -515,7 +522,8 @@ encoder to its packet), `encode_latency_seconds` (histogram), `codec_info`
 `mxl_flow_reopens_total` (label `reason` `recreated` or `stalled`: egress
 readers opened again because their flow was re-created or its head stalled,
 §6.1), `av_resyncs_total` and `av_resync_jump_ms` (label `essence` `video` or
-`audio`: ingest re-anchors, §5.4, and the last one's size in ms),
+`audio`: ingest re-anchors, §5.4, and the last one's size in ms), `av_delay_ms`
+(label `essence`: the applied A/V delays of an ingest, §5.4),
 `egress_repeated_frames_total`, `egress_slate_frames_total` and
 `egress_audio_silent_grains_total` (§6.1), `srt_connect_failures_total` (failed
 connect attempts of a caller or rendezvous main link), plus process. No GPU gauges (removed in 1.4.2): each read ran `nvidia-smi`,

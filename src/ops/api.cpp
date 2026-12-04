@@ -6,6 +6,7 @@
 #include "util/logging.hpp"
 #include "version.hpp"
 
+#include <cctype>
 #include <sstream>
 
 namespace srtgw
@@ -34,6 +35,42 @@ std::vector<std::string> parts(std::string const& path)
         }
     }
     return out;
+}
+std::string urlDecode(std::string const& text)
+{
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i)
+    {
+        if (text[i] == '%' && i + 2 < text.size() && std::isxdigit(static_cast<unsigned char>(text[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(text[i + 2])))
+        {
+            out += static_cast<char>(std::stoi(text.substr(i + 1, 2), nullptr, 16));
+            i += 2;
+        }
+        else
+        {
+            out += text[i];
+        }
+    }
+    return out;
+}
+
+// A/V sync contract v1: a delay in the body (absent: `fallback`); false when it is not a number 0-1000.
+bool avDelayField(picojson::value const& body, std::string const& key, double fallback, double* out, std::string* error)
+{
+    auto const value = json::field(body, key);
+    if (!value)
+    {
+        *out = fallback;
+        return true;
+    }
+    if (!value->is<double>() || !(value->get<double>() >= 0 && value->get<double>() <= 1000))
+    {
+        *error = key + " must be a number of ms, 0-1000";
+        return false;
+    }
+    *out = value->get<double>();
+    return true;
 }
 } // namespace
 
@@ -181,6 +218,67 @@ HttpResponse Api::handle(HttpRequest const& request) const
             {
                 auto const channel = store_.upsertChannel(request.body);
                 return text(200, channelToJson(channel, false));
+            }
+            if (path.size() == 3 && path[2] == "av" && request.method == "GET")
+            {
+                std::ostringstream out;
+                out << "{\"version\":1,\"channels\":[";
+                bool first = true;
+                for (auto const& channel : store_.config().channels)
+                {
+                    if (channel.direction != "ingest")
+                    {
+                        continue;
+                    }
+                    out << (first ? "" : ",") << channels_.avEntryJson(channel);
+                    first = false;
+                }
+                out << "]}";
+                return text(200, out.str());
+            }
+            if (path.size() == 4 && path[2] == "av" && request.method == "PUT")
+            {
+                auto const id = urlDecode(path[3]);
+                ChannelConfig existing;
+                bool have = false;
+                for (auto const& channel : store_.config().channels)
+                {
+                    if (channel.id == id)
+                    {
+                        existing = channel;
+                        have = true;
+                    }
+                }
+                if (!have)
+                {
+                    return text(404, "{\"error\":\"unknown channel\"}");
+                }
+                if (existing.direction != "ingest")
+                {
+                    return text(422, "{\"error\":\"A/V delays apply to ingest channels only\"}");
+                }
+                std::string error;
+                auto const body = json::parse(request.body, &error);
+                if (!error.empty() || !body.is<picojson::object>())
+                {
+                    return text(422, "{\"error\":\"the body must be a JSON object\"}");
+                }
+                double videoMs = 0;
+                double audioMs = 0;
+                if (!avDelayField(body, "video_delay_ms", existing.avVideoDelayMs, &videoMs, &error) ||
+                    !avDelayField(body, "audio_delay_ms", existing.avAudioDelayMs, &audioMs, &error))
+                {
+                    return text(422, std::string("{\"error\":\"") + log::jsonEscape(error) + "\"}");
+                }
+                picojson::object av;
+                av["video_delay_ms"] = picojson::value(videoMs);
+                av["audio_delay_ms"] = picojson::value(audioMs);
+                picojson::object patch;
+                patch["id"] = picojson::value(id);
+                patch["av"] = picojson::value(av);
+                auto const channel = store_.upsertChannel(picojson::value(patch).serialize());
+                channels_.applyAv(id, channel.avVideoDelayMs, channel.avAudioDelayMs);
+                return text(200, channels_.avEntryJson(channel));
             }
             if (path.size() >= 4 && path[2] == "channels")
             {

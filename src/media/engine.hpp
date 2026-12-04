@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config/config.hpp"
+#include "media/format.hpp"
 #include "mxl/domain.hpp"
 #include "ops/metrics.hpp"
 #include "srt/socket.hpp"
@@ -120,6 +121,11 @@ public:
     // every channel first, so they end in parallel.
     void requestStop();
     [[nodiscard]] PipelineStatus status() const;
+    // A/V sync contract v1: stamp the video / audio this much later (ms, 0-1000), live. The video
+    // moves in whole frames (rounded up, the excess to the audio; planAvDelay).
+    void setAvDelay(double videoDelayMs, double audioDelayMs);
+    // The delays asked for (ms) and what is applied.
+    [[nodiscard]] AvDelayPlan avDelay(double* videoDelayMs = nullptr, double* audioDelayMs = nullptr) const;
 
 private:
     void runIo();
@@ -139,6 +145,13 @@ private:
     std::mutex mediaMu_;
     struct Shared;
     std::unique_ptr<Shared> shared_;
+    mutable std::mutex avMu_;
+    double avVideoMs_ = 0;
+    double avAudioMs_ = 0;
+    AvDelayPlan avPlan_;
+    // The plan's frames and samples, read by the clock and IO threads each grain or frame.
+    std::atomic<std::int64_t> avVideoFrames_{0};
+    std::atomic<std::int64_t> avAudioSamples_{0};
     std::thread io_;
     std::thread clock_;
     std::thread mainLink_;

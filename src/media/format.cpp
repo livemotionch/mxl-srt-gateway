@@ -1,5 +1,6 @@
 #include "media/format.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 
@@ -137,6 +138,24 @@ std::int64_t sampleIndexAtGrain(std::int64_t grainIndex, int rateNum, int rateDe
     }
     __int128 const num = static_cast<__int128>(grainIndex) * 48000 * rateDen + rateNum / 2;
     return static_cast<std::int64_t>(num / rateNum);
+}
+
+AvDelayPlan planAvDelay(double videoDelayMs, double audioDelayMs, int rateNum, int rateDen)
+{
+    AvDelayPlan plan;
+    videoDelayMs = std::max(0.0, videoDelayMs);
+    audioDelayMs = std::max(0.0, audioDelayMs);
+    double const frameMs = rateNum > 0 && rateDen > 0 ? 1000.0 * rateDen / rateNum : 0.0;
+    if (frameMs > 0)
+    {
+        // 1e-6: 40 ms at 25p is one frame, not two by a rounding error.
+        plan.videoFrames = static_cast<std::int64_t>(std::ceil(videoDelayMs / frameMs - 1e-6));
+    }
+    plan.videoMs = static_cast<double>(plan.videoFrames) * frameMs;
+    double const audioMs = audioDelayMs + std::max(0.0, plan.videoMs - videoDelayMs);
+    plan.audioSamples = std::llround(audioMs * 48.0);
+    plan.audioMs = static_cast<double>(plan.audioSamples) / 48.0;
+    return plan;
 }
 
 int samplesPerGrain(std::int64_t grainIndex, int rateNum, int rateDen)

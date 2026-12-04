@@ -472,6 +472,10 @@ void validateConfig(Config const& config)
         {
             error += channel.id + " audio_offset_ms must be -1000 to 1000; ";
         }
+        if (!(channel.avVideoDelayMs >= 0 && channel.avVideoDelayMs <= 1000) || !(channel.avAudioDelayMs >= 0 && channel.avAudioDelayMs <= 1000))
+        {
+            error += channel.id + " av video_delay_ms and audio_delay_ms must be 0-1000; ";
+        }
         if (channel.avResyncMs < 40 || channel.avResyncMs > 1000)
         {
             error += channel.id + " av_resync_ms must be 40-1000; ";
@@ -873,6 +877,10 @@ std::string channelToJson(ChannelConfig const& channel, bool includeSecrets)
     obj["loss_mode"] = picojson::value(channel.lossMode);
     obj["audio_offset_ms"] = picojson::value(channel.audioOffsetMs);
     obj["av_resync_ms"] = picojson::value(static_cast<double>(channel.avResyncMs));
+    picojson::object av;
+    av["video_delay_ms"] = picojson::value(channel.avVideoDelayMs);
+    av["audio_delay_ms"] = picojson::value(channel.avAudioDelayMs);
+    obj["av"] = picojson::value(av);
     picojson::array outputs;
     for (auto const& output : channel.audioOutputs)
     {
@@ -936,6 +944,14 @@ std::string channelToJson(ChannelConfig const& channel, bool includeSecrets)
     return picojson::value(obj).serialize();
 }
 
+std::string channelSignature(ChannelConfig const& channel)
+{
+    ChannelConfig copy = channel;
+    copy.avVideoDelayMs = 0;
+    copy.avAudioDelayMs = 0;
+    return channelToJson(copy, true);
+}
+
 ChannelConfig channelFromJson(std::string const& text, ChannelConfig const* previous)
 {
     std::string error;
@@ -995,6 +1011,11 @@ ChannelConfig channelFromJson(std::string const& text, ChannelConfig const* prev
     channel.lossMode = json::fieldString(root, "loss_mode", channel.lossMode);
     channel.audioOffsetMs = json::fieldDouble(root, "audio_offset_ms", channel.audioOffsetMs);
     channel.avResyncMs = json::fieldInt(root, "av_resync_ms", channel.avResyncMs);
+    if (auto const av = json::field(root, "av"); av && av->is<picojson::object>())
+    {
+        channel.avVideoDelayMs = json::fieldDouble(*av, "video_delay_ms", channel.avVideoDelayMs);
+        channel.avAudioDelayMs = json::fieldDouble(*av, "audio_delay_ms", channel.avAudioDelayMs);
+    }
     if (json::has(root, "audio_outputs"))
     {
         channel.audioOutputs.clear();

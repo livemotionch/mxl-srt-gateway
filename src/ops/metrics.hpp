@@ -43,6 +43,10 @@ struct ChannelMetrics
     double encodeLatencySum = 0;
     std::vector<std::uint64_t> encodeLatencyBuckets;
     int failoverActive = 0;
+    // Ingest: the applied A/V delays (after rounding), mxl_srt_gateway_av_delay_ms.
+    bool hasAv = false;
+    double avVideoDelayMs = 0;
+    double avAudioDelayMs = 0;
     std::string decoder;
     std::string encoder;
     std::string sourceFormat;

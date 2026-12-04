@@ -30,6 +30,7 @@ extern "C"
 #include <deque>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 
 namespace srtgw::encoder
@@ -62,6 +63,17 @@ std::int64_t taiNs(std::uint64_t value)
 }
 
 // Sample index (48 kHz) to TAI ns.
+// A/V sync contract v1: each track's read delay (samples), in document order.
+std::vector<std::int64_t> trackDelays(Document const& document)
+{
+    std::vector<std::int64_t> out;
+    for (auto const& track : document.audioTracks)
+    {
+        out.push_back(trackDelaySamples(document, track));
+    }
+    return out;
+}
+
 std::int64_t sampleNs(std::int64_t sample)
 {
     return static_cast<std::int64_t>((static_cast<__int128>(sample) * 62500) / 3);
@@ -199,14 +211,17 @@ struct Service::VideoStream
     Video video;
     std::string name;
     std::atomic<bool> stop{false};
+    // A/V sync contract v1: video.delay_ms in whole frames, changed live (Service::apply).
+    std::atomic<std::int64_t> delayFrames{0};
     mutable std::mutex mu;
     VideoStatus status;
     std::thread thread;
 
-    VideoStream(Service& service, Video settings, std::string encoderName)
+    VideoStream(Service& service, Video settings, std::string encoderName, std::int64_t frames)
         : svc(service)
         , video(std::move(settings))
         , name(std::move(encoderName))
+        , delayFrames(frames)
     {
         thread = std::thread([this] { run(); });
     }
@@ -473,7 +488,11 @@ void Service::VideoStream::run()
                 bool const headFresh = tickAt - headMoved < std::chrono::nanoseconds(static_cast<std::int64_t>(3e9 / std::max(1.0, source.rate.hz())));
                 if (head > static_cast<std::uint64_t>(offset) && headFresh)
                 {
-                    std::uint64_t const due = grainIndexAt(source.rate, tickNs);
+                    // video.delay_ms: the grain of that many frames earlier, with this tick's PTS
+                    // (the delayed video shows older content at the same output time).
+                    auto const frames = static_cast<std::uint64_t>(std::max<std::int64_t>(0, delayFrames.load()));
+                    std::uint64_t const delayNs = frames > index ? 0 : tickNs - grainTimeNs(target.rate, index - frames);
+                    std::uint64_t const due = grainIndexAt(source.rate, tickNs - delayNs);
                     std::uint64_t const srcIndex = std::min(due - static_cast<std::uint64_t>(offset), head);
                     bool invalid = false;
                     std::uint8_t const* grain = nullptr;
@@ -761,6 +780,8 @@ struct Service::AudioEngine
         std::deque<std::pair<int, bool>> segments; // (samples, substitute) in the FIFO
         std::int64_t fifoStart = 0;                // sample index of fifo[0]
         bool haveStart = false;
+        // A/V sync contract v1: the samples this track is read later by (changed live).
+        std::int64_t delaySamples = 0;
         RateMeter meter;
         AudioStatus status;
 
@@ -778,14 +799,20 @@ struct Service::AudioEngine
         Clock::time_point nextOpen;
         Clock::time_point nextCheck;
         HeadWatch watch;
-        std::vector<float> samples;
-        bool valid = false;
+        // This tick's samples by the delay (samples) they were read with.
+        struct Read
+        {
+            std::vector<float> samples;
+            bool valid = false;
+        };
+        std::map<std::int64_t, Read> reads;
     };
 
     Service& svc;
     std::atomic<bool> stop{false};
     std::mutex mu; // desired_, name_, rate_, statuses_
     std::vector<AudioTrack> desired_;
+    std::vector<std::int64_t> delays_; // samples, by desired_
     std::string name_;
     Rate rate_;
     bool dirty_ = true;
@@ -807,10 +834,11 @@ struct Service::AudioEngine
         }
     }
 
-    void set(std::vector<AudioTrack> tracks, std::string name, Rate rate)
+    void set(std::vector<AudioTrack> tracks, std::vector<std::int64_t> delays, std::string name, Rate rate)
     {
         std::lock_guard const lock{mu};
         desired_ = std::move(tracks);
+        delays_ = std::move(delays);
         name_ = std::move(name);
         rate_ = rate;
         dirty_ = true;
@@ -824,7 +852,8 @@ struct Service::AudioEngine
 
     static std::string keyOf(AudioTrack const& track, std::string const& name, Rate const& rate)
     {
-        return trackJson(track) + "|" + name + "|" + rate.name;
+        // Without delay_ms: a delay changes live.
+        return trackJson(track, false) + "|" + name + "|" + rate.name;
     }
 
     std::unique_ptr<Track> open(AudioTrack const& cfg, std::string const& name, Rate const& rate)
@@ -984,16 +1013,25 @@ void Service::AudioEngine::run()
             {
                 dirty_ = false;
                 auto const desired = desired_;
+                auto const delays = delays_;
                 auto const name = name_;
                 auto const newRate = rate_;
                 lock.unlock();
                 std::vector<std::unique_ptr<Track>> next;
-                for (auto const& cfg : desired)
+                for (std::size_t d = 0; d < desired.size(); ++d)
                 {
+                    auto const& cfg = desired[d];
+                    std::int64_t const delay = d < delays.size() ? delays[d] : 0;
                     auto const key = keyOf(cfg, name, newRate);
                     auto it = std::find_if(tracks.begin(), tracks.end(), [&](auto const& t) { return t && t->cfg.id == cfg.id; });
                     if (it != tracks.end() && (*it)->key == key)
                     {
+                        if ((*it)->delaySamples != delay)
+                        {
+                            log::info("av_delay", {{"stream", "audio"}, {"track", cfg.id}, {"delay_samples", std::to_string(delay)}});
+                        }
+                        (*it)->cfg = cfg;
+                        (*it)->delaySamples = delay;
                         next.push_back(std::move(*it));
                         continue;
                     }
@@ -1004,6 +1042,7 @@ void Service::AudioEngine::run()
                         it->reset();
                     }
                     next.push_back(open(cfg, name, newRate));
+                    next.back()->delaySamples = delay;
                 }
                 for (auto& old : tracks)
                 {
@@ -1046,20 +1085,25 @@ void Service::AudioEngine::run()
         std::int64_t const end = sampleIndexAtGrain(static_cast<std::int64_t>(index + 1), rate.num, rate.den) - sampleIndexAtGrain(offset, rate.num, rate.den);
         std::int64_t const start = end - count;
         std::uint64_t const nextTickNs = grainTimeNs(rate, index + 1);
-        // The receivers the tracks route from.
+        // The receivers the tracks route from, and the delays they are read with.
         bool used[kAudioReceivers + 1] = {};
+        std::set<std::int64_t> delays[kAudioReceivers + 1];
         for (auto const& track : tracks)
         {
             for (auto const& route : track->cfg.routes)
             {
                 used[route.receiver] = true;
+                delays[route.receiver].insert(track->delaySamples);
             }
         }
         auto const now = Clock::now();
         for (int n = 1; n <= kAudioReceivers; ++n)
         {
             auto& input = inputs[static_cast<std::size_t>(n)];
-            input.valid = false;
+            for (auto& read : input.reads)
+            {
+                read.second.valid = false;
+            }
             if (!used[n])
             {
                 if (input.reader.isOpen())
@@ -1117,7 +1161,12 @@ void Service::AudioEngine::run()
             {
                 std::uint64_t const nowNs = taiNowNs();
                 std::uint64_t const timeout = std::min<std::uint64_t>(20000000, nowNs < nextTickNs ? nextTickNs - nowNs : 0);
-                input.valid = input.reader.read(static_cast<std::uint64_t>(end), count, timeout, input.samples);
+                for (std::int64_t const delay : delays[n])
+                {
+                    // A delayed read is older than the undelayed one: it is there, no wait.
+                    auto& read = input.reads[delay];
+                    read.valid = end - delay > 0 && input.reader.read(static_cast<std::uint64_t>(end - delay), count, delay == 0 ? timeout : 0, read.samples);
+                }
             }
         }
         std::vector<float> chunk;
@@ -1136,7 +1185,8 @@ void Service::AudioEngine::run()
                 auto const& route = track.cfg.routes[static_cast<std::size_t>(ch)];
                 auto const& input = inputs[static_cast<std::size_t>(route.receiver)];
                 int const srcChannels = input.reader.channels();
-                if (!input.valid || route.channel > srcChannels)
+                auto const read = input.reads.find(track.delaySamples);
+                if (read == input.reads.end() || !read->second.valid || route.channel > srcChannels)
                 {
                     substitute = true;
                     continue;
@@ -1144,7 +1194,7 @@ void Service::AudioEngine::run()
                 int const src = route.channel - 1;
                 for (int i = 0; i < count; ++i)
                 {
-                    chunk[static_cast<std::size_t>(i * channels + ch)] = input.samples[static_cast<std::size_t>(i * srcChannels + src)];
+                    chunk[static_cast<std::size_t>(i * channels + ch)] = read->second.samples[static_cast<std::size_t>(i * srcChannels + src)];
                 }
             }
             feed(track, chunk.data(), count, start, substitute, packet);
@@ -1189,14 +1239,14 @@ void Service::start(Document document)
     document_ = document;
     if (document_.video)
     {
-        video_ = std::make_unique<VideoStream>(*this, *document_.video, document_.name);
+        video_ = std::make_unique<VideoStream>(*this, *document_.video, document_.name, videoDelayFrames(document_));
     }
     Rate rate{25, 1, "25"};
     if (document_.video)
     {
         rate = targetFormat(*document_.video).rate;
     }
-    audio_->set(document_.audioTracks, document_.name, rate);
+    audio_->set(document_.audioTracks, trackDelays(document_), document_.name, rate);
     generation_.fetch_add(1);
     log::info("encoder_started", {{"name", document_.name}, {"video", document_.video ? document_.video->codec : "none"},
                                      {"audio_tracks", std::to_string(document_.audioTracks.size())}});
@@ -1231,7 +1281,7 @@ void Service::apply(Document document)
     }
     bool const nameChanged = document.name != document_.name;
     bool const videoChanged = nameChanged || document.video.has_value() != document_.video.has_value() ||
-                              (document.video && videoJson(*document.video) != videoJson(*document_.video));
+                              (document.video && videoJson(*document.video, false) != videoJson(*document_.video, false));
     if (videoChanged)
     {
         log::info("stream_restart", {{"stream", "video"}, {"video", document.video ? videoJson(*document.video) : "null"}});
@@ -1239,7 +1289,16 @@ void Service::apply(Document document)
         video_.reset();
         if (document.video)
         {
-            video_ = std::make_unique<VideoStream>(*this, *document.video, document.name);
+            video_ = std::make_unique<VideoStream>(*this, *document.video, document.name, videoDelayFrames(document));
+        }
+    }
+    else if (video_ && document.video)
+    {
+        // Only video.delay_ms changed (or nothing): live, no restart.
+        auto const frames = videoDelayFrames(document);
+        if (video_->delayFrames.exchange(frames) != frames)
+        {
+            log::info("av_delay", {{"stream", "video"}, {"delay_frames", std::to_string(frames)}});
         }
     }
     Rate rate{25, 1, "25"};
@@ -1249,7 +1308,7 @@ void Service::apply(Document document)
     }
     if (audio_)
     {
-        audio_->set(document.audioTracks, document.name, rate);
+        audio_->set(document.audioTracks, trackDelays(document), document.name, rate);
     }
     document_ = std::move(document);
     generation_.fetch_add(1);
@@ -1370,6 +1429,8 @@ std::string Service::metrics() const
         out << "mxl_encoder_video_flow_reopens_total " << s.flowReopens << "\n";
         out << "mxl_encoder_write_errors_total{stream=\"video\"} " << s.writeErrors << "\n";
         out << "mxl_encoder_video_info{codec=\"" << s.codec << "\",hw=\"" << s.codecHw << "\",codec_name=\"" << document_.video->codec << "\"} 1\n";
+        auto const rate = targetFormat(*document_.video).rate;
+        out << "mxl_encoder_av_delay_ms{stream=\"video\"} " << static_cast<double>(video_->delayFrames.load()) * 1000.0 * rate.den / rate.num << "\n";
     }
     else
     {
@@ -1385,6 +1446,10 @@ std::string Service::metrics() const
         out << "mxl_encoder_audio_substitute" << label << " " << (s.substitute ? 1 : 0) << "\n";
         out << "mxl_encoder_audio_substitute_aus_total" << label << " " << s.substituteAus << "\n";
         out << "mxl_encoder_write_errors_total{stream=\"audio:" << s.id << "\"} " << s.writeErrors << "\n";
+    }
+    for (auto const& track : document_.audioTracks)
+    {
+        out << "mxl_encoder_av_delay_ms{stream=\"audio:" << track.id << "\"} " << static_cast<double>(trackDelaySamples(document_, track)) / 48.0 << "\n";
     }
     double resident = 0;
     double cpu = 0;

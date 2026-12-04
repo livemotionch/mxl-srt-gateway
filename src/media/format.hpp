@@ -40,4 +40,17 @@ std::string formatLabel(int width, int height, bool interlaced, Rate const& rate
 
 int samplesPerGrain(std::int64_t grainIndex, int rateNum, int rateDen);
 std::int64_t sampleIndexAtGrain(std::int64_t grainIndex, int rateNum, int rateDen);
+
+// A/V sync contract v1 (§1): per-path delays (ms, >= 0) in what a function can move. The video
+// moves in whole frames of `rateNum/rateDen` (rounded up); the excess goes to the audio, so the
+// A/V difference stays exact to the 48 kHz sample.
+struct AvDelayPlan
+{
+    std::int64_t videoFrames = 0;
+    std::int64_t audioSamples = 0;
+    // The applied delays (after rounding).
+    double videoMs = 0;
+    double audioMs = 0;
+};
+[[nodiscard]] AvDelayPlan planAvDelay(double videoDelayMs, double audioDelayMs, int rateNum, int rateDen);
 } // namespace srtgw

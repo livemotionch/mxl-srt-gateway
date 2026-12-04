@@ -460,6 +460,8 @@ struct IngestPipeline::Shared
         AudioAligner aligner;
         // How late the audio that arrived since the writer's last grain came for its due time.
         std::int64_t lateNs = INT64_MIN;
+        // The A/V delay (`av.audio_delay_ms`, samples) the queue's head has been moved by.
+        std::int64_t avDelaySamples = 0;
     };
     std::vector<AudioQ> audio;
     // The source PTS -> TAI offset (ns) the video frames are stamped with.
@@ -495,6 +497,37 @@ IngestPipeline::IngestPipeline(ChannelConfig config, std::shared_ptr<MxlDomain> 
 {
     status_.targetFormat = config_.target.label();
     status_.request = publicRequest(config_, config_.announceAddress.empty() ? config_.srt.localAddress : config_.announceAddress);
+    setAvDelay(config_.avVideoDelayMs, config_.avAudioDelayMs);
+}
+
+void IngestPipeline::setAvDelay(double videoDelayMs, double audioDelayMs)
+{
+    std::lock_guard const lock{avMu_};
+    if (videoDelayMs == avVideoMs_ && audioDelayMs == avAudioMs_)
+    {
+        return;
+    }
+    avVideoMs_ = videoDelayMs;
+    avAudioMs_ = audioDelayMs;
+    avPlan_ = planAvDelay(videoDelayMs, audioDelayMs, config_.target.rate.num, config_.target.rate.den);
+    avVideoFrames_.store(avPlan_.videoFrames);
+    avAudioSamples_.store(avPlan_.audioSamples);
+    log::info("av_delay", {{"channel", config_.id}, {"video_delay_ms", std::to_string(videoDelayMs)}, {"audio_delay_ms", std::to_string(audioDelayMs)},
+                              {"video_frames", std::to_string(avPlan_.videoFrames)}, {"audio_samples", std::to_string(avPlan_.audioSamples)}});
+}
+
+AvDelayPlan IngestPipeline::avDelay(double* videoDelayMs, double* audioDelayMs) const
+{
+    std::lock_guard const lock{avMu_};
+    if (videoDelayMs != nullptr)
+    {
+        *videoDelayMs = avVideoMs_;
+    }
+    if (audioDelayMs != nullptr)
+    {
+        *audioDelayMs = avAudioMs_;
+    }
+    return avPlan_;
 }
 
 IngestPipeline::~IngestPipeline()
@@ -992,6 +1025,8 @@ void IngestPipeline::runIo()
         bool gpuPackFailed = false;
         // Frames the writer's queue keeps (set with the graph).
         std::size_t queueFrames = 8;
+        // The rate of the frames the queue gets: it also keeps the A/V video delay's frames.
+        double queueHz = 0;
         std::int64_t const latencyNs = static_cast<std::int64_t>(config_.syncLatencyMs) * 1000000LL;
         std::int64_t const grainNs = 1000000000LL * config_.target.rate.den / config_.target.rate.num;
         auto const audioOffsetNs = static_cast<std::int64_t>(config_.audioOffsetMs * 1000000.0);
@@ -1162,6 +1197,7 @@ void IngestPipeline::runIo()
                             // frame per source field, or the target's frames.
                             double const frameHz = std::max(detected.fieldHz(), config_.target.fieldHz());
                             queueFrames = std::max<std::size_t>(8, static_cast<std::size_t>(std::ceil((config_.syncLatencyMs + 100) * frameHz / 1000.0)));
+                            queueHz = frameHz;
                             std::lock_guard const lock{shared_->mediaMu};
                             shared_->source = detected;
                             shared_->sourceKnown = true;
@@ -1228,7 +1264,9 @@ void IngestPipeline::runIo()
                                     shared_->codecDelayMs = shared_->codecDelayMs == 0 ? delayMs : shared_->codecDelayMs * 0.95 + delayMs * 0.05;
                                 }
                                 shared_->frames.push_back(std::move(adapted));
-                                while (shared_->frames.size() > queueFrames)
+                                std::size_t const delayFrames = static_cast<std::size_t>(
+                                    std::ceil(static_cast<double>(avVideoFrames_.load()) * queueHz * config_.target.rate.den / std::max(1, config_.target.rate.num)));
+                                while (shared_->frames.size() > queueFrames + delayFrames)
                                 {
                                     shared_->frames.pop_front();
                                 }
@@ -1359,7 +1397,8 @@ void IngestPipeline::runIo()
                                     // PTS + sync_latency_ms + the video's phase on the grid (VideoPhase) - a
                                     // grain (+ audio_offset_ms).
                                     std::int64_t const phaseNs = shared_->videoPhaseNs >= 0 ? shared_->videoPhaseNs : grainNs / 2;
-                                    std::int64_t const dueNs = startNs + shared_->ptsOffsetNs + latencyNs + phaseNs - grainNs + audioOffsetNs;
+                                    std::int64_t const avDelayNs = avAudioSamples_.load() * 1000000000LL / 48000;
+                                    std::int64_t const dueNs = startNs + shared_->ptsOffsetNs + latencyNs + phaseNs - grainNs + audioOffsetNs + avDelayNs;
                                     queue.lateNs = std::max(queue.lateNs, static_cast<std::int64_t>(taiNowNs()) - dueNs);
                                 }
                                 if (queue.ptsValid && !queue.samples.empty())
@@ -1501,13 +1540,33 @@ void IngestPipeline::runClock()
             // + later (silence before it), - earlier (its head dropped).
             std::int64_t const mapStep = mapShiftSamples(shared_->mapStepNs);
             shared_->mapStepNs = 0;
+            // av.audio_delay_ms (and the video delay's excess): the audio plays that much later. A
+            // change moves the queued audio at once (silence before it, or its head dropped), so the
+            // aligner sees no error from it.
+            std::int64_t const avDelaySamples = avAudioSamples_.load();
+            std::int64_t const avAudioDelayNs = avDelaySamples * 1000000000LL / 48000;
             shared_->videoPhaseNs = phase.valid ? phase.value(grainNs) : -1;
             for (std::size_t q = 0; q < shared_->audio.size(); ++q)
             {
                 auto& live = shared_->audio[q];
+                std::int64_t const avShift = avDelaySamples - live.avDelaySamples;
+                live.avDelaySamples = avDelaySamples;
                 if (live.channels <= 0 || live.samples.empty())
                 {
                     continue;
+                }
+                if (avShift > 0 && mapStep != kClearQueue)
+                {
+                    live.samples.insert(live.samples.begin(), static_cast<std::size_t>(avShift * live.channels), 0.f);
+                }
+                else if (avShift < 0)
+                {
+                    auto const queuedNow = static_cast<std::int64_t>(live.samples.size() / static_cast<std::size_t>(live.channels));
+                    live.samples.erase(live.samples.begin(), live.samples.begin() + static_cast<std::ptrdiff_t>(std::min(-avShift, queuedNow) * live.channels));
+                    if (live.samples.empty())
+                    {
+                        continue;
+                    }
                 }
                 if (mapStep == kClearQueue)
                 {
@@ -1537,7 +1596,7 @@ void IngestPipeline::runClock()
                     headNs = mappedNs;
                     targetNs -= phase.value(grainNs);
                 }
-                targetNs -= audioOffsetNs;
+                targetNs -= audioOffsetNs + avAudioDelayNs;
                 std::int64_t const correction = live.aligner.add(targetNs - headNs, live.lateNs);
                 live.lateNs = INT64_MIN;
                 if (live.aligner.resynced)
@@ -1590,7 +1649,12 @@ void IngestPipeline::runClock()
         // The video waits as long as the first track's audio is held (AudioAligner), up to 80 ms, so
         // lip sync holds while a source sends its audio late; the frame queue keeps 100 ms beyond
         // sync_latency_ms.
-        auto const decision = sync.choose(static_cast<std::int64_t>(grainTimeNs(config_.target.rate, index)) - videoHoldNs, stamps);
+        // av.video_delay_ms: the frame of that many frames earlier (stamped that much later).
+        auto const avFrames = static_cast<std::uint64_t>(std::max<std::int64_t>(0, avVideoFrames_.load()));
+        auto const videoDelayNs = avFrames > index ? 0
+                                                   : static_cast<std::int64_t>(grainTimeNs(config_.target.rate, index)) -
+                                                         static_cast<std::int64_t>(grainTimeNs(config_.target.rate, index - avFrames));
+        auto const decision = sync.choose(static_cast<std::int64_t>(grainTimeNs(config_.target.rate, index)) - videoHoldNs - videoDelayNs, stamps);
         sync.commit(decision);
         if (!decision.slate && !decision.repeat)
         {
@@ -1599,7 +1663,7 @@ void IngestPipeline::runClock()
                 if (stamp.index == decision.sourceIndex)
                 {
                     auto const shownNs = static_cast<std::int64_t>(grainTimeNs(config_.target.rate, index));
-                    phase.add(shownNs - videoHoldNs - static_cast<std::int64_t>(config_.syncLatencyMs) * 1000000LL - stamp.mappedPtsNs,
+                    phase.add(shownNs - videoHoldNs - videoDelayNs - static_cast<std::int64_t>(config_.syncLatencyMs) * 1000000LL - stamp.mappedPtsNs,
                         static_cast<std::int64_t>(grainTimeNs(config_.target.rate, index + 1)) - shownNs);
                     break;
                 }

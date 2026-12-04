@@ -1583,3 +1583,77 @@ TEST_CASE("the channel status names the video codec's hardware")
     CHECK(videoCodecHw("", "libx264") == "none");
     CHECK(videoCodecHw("", "").empty());
 }
+
+TEST_CASE("A/V delay plan: video in whole frames rounded up, the excess to the audio")
+{
+    auto plan = planAvDelay(30, 0, 50, 1);
+    CHECK(plan.videoFrames == 2);
+    CHECK(plan.videoMs == doctest::Approx(40));
+    CHECK(plan.audioSamples == 480);
+    CHECK(plan.audioMs == doctest::Approx(10));
+    plan = planAvDelay(0, 0, 50, 1);
+    CHECK(plan.videoFrames == 0);
+    CHECK(plan.audioSamples == 0);
+    plan = planAvDelay(40, 40, 25, 1);
+    CHECK(plan.videoFrames == 1);
+    CHECK(plan.audioSamples == 1920);
+    plan = planAvDelay(0, 80, 50, 1);
+    CHECK(plan.videoFrames == 0);
+    CHECK(plan.audioSamples == 3840);
+    // 59.94: a frame is 16.683 ms; 20 ms is two frames (33.367 ms), the audio 13.367 ms later.
+    plan = planAvDelay(20, 0, 60000, 1001);
+    CHECK(plan.videoFrames == 2);
+    CHECK(plan.audioSamples == 642);
+    // The A/V difference stays exact to the sample.
+    plan = planAvDelay(1000, 1000, 30000, 1001);
+    CHECK(plan.videoFrames == 30);
+    CHECK(plan.audioSamples - std::llround(plan.videoMs * 48.0) == 0);
+}
+
+TEST_CASE("channel av: round trip, validation, not in the restart signature")
+{
+    auto channel = defaultIngest("in1", 9000);
+    auto const before = channelSignature(channel);
+    auto const changed = channelFromJson(R"({"av":{"video_delay_ms":40,"audio_delay_ms":12.5}})", &channel);
+    CHECK(changed.avVideoDelayMs == 40);
+    CHECK(changed.avAudioDelayMs == 12.5);
+    CHECK(channelSignature(changed) == before);
+    CHECK(channelToJson(changed, false) != channelToJson(channel, false));
+    auto const again = channelFromJson(channelToJson(changed, true), nullptr);
+    CHECK(again.avVideoDelayMs == 40);
+    CHECK(again.avAudioDelayMs == 12.5);
+    // A body without av keeps the delays.
+    auto const kept = channelFromJson(R"({"sync_latency_ms":200})", &changed);
+    CHECK(kept.avAudioDelayMs == 12.5);
+    CHECK(channelSignature(kept) != before);
+
+    Config config;
+    config.mxlOutputDomainDir = "/tmp/x";
+    auto bad = channel;
+    bad.avVideoDelayMs = 1001;
+    config.channels = {bad};
+    std::string message;
+    try
+    {
+        validateConfig(config);
+    }
+    catch (ConfigError const& ex)
+    {
+        message = ex.what();
+    }
+    CHECK_MESSAGE(message.find("av video_delay_ms and audio_delay_ms must be 0-1000") != std::string::npos, message);
+}
+
+TEST_CASE("metrics: av_delay_ms per channel and essence")
+{
+    ProcessMetrics metrics;
+    ChannelMetrics item;
+    item.id = "cam1";
+    item.hasAv = true;
+    item.avVideoDelayMs = 40;
+    item.avAudioDelayMs = 10;
+    metrics.channels.push_back(item);
+    auto const text = renderMetrics(metrics);
+    CHECK(text.find("mxl_srt_gateway_av_delay_ms{channel=\"cam1\",essence=\"video\"} 40\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_av_delay_ms{channel=\"cam1\",essence=\"audio\"} 10\n") != std::string::npos);
+}

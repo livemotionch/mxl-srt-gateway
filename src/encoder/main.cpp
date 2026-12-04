@@ -174,6 +174,10 @@ int main()
         {
             throw ConfigError(std::string("encoder document (") + origin + "): " + ex.what());
         }
+        if (auto const problem = encoder::delayProblem(document, loaded.config.historyDurationNs); !problem.empty())
+        {
+            log::warn("encoder_delay_too_deep", {{"origin", origin}, {"error", problem}});
+        }
         if (settings.name.empty())
         {
             settings.name = document.name.empty() ? "Encoder" : document.name;
@@ -274,6 +278,13 @@ int main()
                         {
                             log::warn("config_rejected", {{"error", ex.what()}});
                             return reply(400, errorJson(ex.what()));
+                        }
+                        // A/V sync contract v1 §1: a delay the history cannot hold is 422, the
+                        // document stays as it was.
+                        if (auto const problem = encoder::delayProblem(next, settings.config.historyDurationNs); !problem.empty())
+                        {
+                            log::warn("config_rejected", {{"error", problem}});
+                            return reply(422, errorJson(problem));
                         }
                         service.apply(next);
                         auto const json = encoder::documentJson(service.document());

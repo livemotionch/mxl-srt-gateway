@@ -41,6 +41,8 @@ struct Video
     std::string nvencPreset = "p4";
     std::string nvencTune = "ull";
     Loss loss;
+    // A/V sync contract v1: read the video this much later (ms, 0-1000), rounded up to whole frames.
+    double delayMs = 0;
 };
 
 struct Route
@@ -58,6 +60,9 @@ struct AudioTrack
     std::string language = "und";
     std::string label;
     std::vector<Route> routes;
+    // A/V sync contract v1: read this track this much later (ms, 0-1000), plus the video delay's
+    // rounding excess.
+    double delayMs = 0;
 };
 
 struct Document
@@ -70,8 +75,17 @@ struct Document
 // Throws DocumentError with a message fit for a 400 answer.
 Document parseDocument(std::string const& json);
 std::string documentJson(Document const& document);
-std::string videoJson(Video const& video);
-std::string trackJson(AudioTrack const& track);
+// `withDelay` false: without `delay_ms`, the stream's restart signature (a delay applies live).
+std::string videoJson(Video const& video, bool withDelay = true);
+std::string trackJson(AudioTrack const& track, bool withDelay = true);
+
+// A/V sync contract v1: the delays the encoder reads with, by the video rate (planAvDelay): the
+// video's frames, and each track's samples (its delay + the video's rounding excess).
+std::int64_t videoDelayFrames(Document const& document);
+std::int64_t trackDelaySamples(Document const& document, AudioTrack const& track);
+// Why the MXL history (`historyNs`, MXL_HISTORY_DURATION_MS) cannot hold the document's delays
+// (they are read that much further back than the read offset of 2 grains); empty when it can.
+std::string delayProblem(Document const& document, std::int64_t historyNs);
 
 // Channels of a track layout: mono 1, stereo 2, 5.1 6, 302m-2|4|6|8.
 int trackChannels(std::string const& layout);

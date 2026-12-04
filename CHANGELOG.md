@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.5.1-lm.2
+
+### Features
+
+- A/V sync contract v1 (Livemotion's stack). Ingest channels: `av: {"video_delay_ms", "audio_delay_ms"}` (0–1000 each) stamps that path later; the video moves in whole frames (rounded up), the excess goes to the audio. `GET /api/v1/av` and `PUT /api/v1/av/{id}` apply it live, and a change of `av` in the channel document no longer restarts the channel. Metric `mxl_srt_gateway_av_delay_ms{channel,essence}` (README, "A/V delays").
+- `mxl-encoder`: `video.delay_ms` and `audio_tracks[i].delay_ms` read that stream later at the same output PTS; a `PUT` that changes only delays applies live; a delay deeper than the MXL history is a 422. Metric `mxl_encoder_av_delay_ms{stream}`.
+
+## 1.5.1-lm.1
 
 ### Features
 

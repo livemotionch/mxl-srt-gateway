@@ -35,6 +35,10 @@ public:
     [[nodiscard]] std::string domainPath(std::string const& domainId) const;
     [[nodiscard]] std::shared_ptr<MxlDomain> outputDomain() const;
     [[nodiscard]] NmosIds ids() const;
+    // A/V sync contract v1: one channel's `GET /api/v1/av` entry (from its config and what its
+    // running pipeline applies), and the delays applied to a running ingest at once.
+    [[nodiscard]] std::string avEntryJson(ChannelConfig const& channel) const;
+    void applyAv(std::string const& id, double videoDelayMs, double audioDelayMs);
 
 private:
     void supervise();

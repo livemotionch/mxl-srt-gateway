@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <set>
+#include <sstream>
 
 namespace srtgw::encoder
 {
@@ -184,6 +185,11 @@ Video parseVideo(picojson::value const& value)
             fail("video.loss.then must be hold, black or slate");
         }
     }
+    video.delayMs = number(value, "delay_ms", 0, where);
+    if (!(video.delayMs >= 0 && video.delayMs <= 1000))
+    {
+        fail("video.delay_ms must be 0-1000");
+    }
     return video;
 }
 
@@ -230,6 +236,11 @@ AudioTrack parseTrack(picojson::value const& value, std::size_t index)
         fail(where + ".language must be an ISO 639-2 code (three lower-case letters)");
     }
     track.label = text(value, "label", "", where);
+    track.delayMs = number(value, "delay_ms", 0, where);
+    if (!(track.delayMs >= 0 && track.delayMs <= 1000))
+    {
+        fail(where + ".delay_ms must be 0-1000");
+    }
     auto const routes = json::field(value, "routes");
     if (!routes || !routes->is<picojson::array>())
     {
@@ -349,18 +360,22 @@ Document parseDocument(std::string const& text)
     return document;
 }
 
-std::string videoJson(Video const& v)
+std::string videoJson(Video const& v, bool withDelay)
 {
     std::string out = "{\"codec\":" + str(v.codec) + ",\"width\":" + std::to_string(v.width) + ",\"height\":" + std::to_string(v.height) +
                       ",\"rate\":" + str(v.rate) + ",\"scan\":" + str(v.scan) + ",\"bitrate\":" + std::to_string(v.bitrate) +
                       ",\"gop_seconds\":" + picojson::value(v.gopSeconds).serialize() + ",\"bframes\":" + std::to_string(v.bframes) + ",\"profile\":" + str(v.profile) +
                       ",\"level\":" + str(v.level) + ",\"encoder\":" + str(v.encoder) + ",\"preset\":" + str(v.preset) + ",\"tune\":" + str(v.tune) +
                       ",\"threads\":" + std::to_string(v.threads) + ",\"nvenc_preset\":" + str(v.nvencPreset) + ",\"nvenc_tune\":" + str(v.nvencTune) +
-                      ",\"loss\":{\"hold_ms\":" + std::to_string(v.loss.holdMs) + ",\"then\":" + str(v.loss.then) + "}}";
-    return out;
+                      ",\"loss\":{\"hold_ms\":" + std::to_string(v.loss.holdMs) + ",\"then\":" + str(v.loss.then) + "}";
+    if (withDelay)
+    {
+        out += ",\"delay_ms\":" + picojson::value(v.delayMs).serialize();
+    }
+    return out + "}";
 }
 
-std::string trackJson(AudioTrack const& t)
+std::string trackJson(AudioTrack const& t, bool withDelay)
 {
     std::string routes = "[";
     for (std::size_t i = 0; i < t.routes.size(); ++i)
@@ -369,7 +384,8 @@ std::string trackJson(AudioTrack const& t)
     }
     routes += "]";
     return "{\"id\":" + str(t.id) + ",\"codec\":" + str(t.codec) + ",\"layout\":" + str(t.layout) + ",\"bitrate\":" + std::to_string(trackBitrate(t)) +
-           ",\"language\":" + str(t.language) + ",\"label\":" + str(t.label) + ",\"routes\":" + routes + "}";
+           ",\"language\":" + str(t.language) + ",\"label\":" + str(t.label) + ",\"routes\":" + routes +
+           (withDelay ? ",\"delay_ms\":" + picojson::value(t.delayMs).serialize() : std::string()) + "}";
 }
 
 std::string documentJson(Document const& document)
@@ -380,6 +396,67 @@ std::string documentJson(Document const& document)
         out += (i > 0 ? "," : "") + trackJson(document.audioTracks[i]);
     }
     return out + "]}";
+}
+
+namespace
+{
+Rate documentRate(Document const& document)
+{
+    // An audio-only encoder ticks at 25 Hz (Service::apply).
+    return document.video ? targetFormat(*document.video).rate : Rate{25, 1, "25"};
+}
+} // namespace
+
+std::int64_t videoDelayFrames(Document const& document)
+{
+    if (!document.video)
+    {
+        return 0;
+    }
+    auto const rate = documentRate(document);
+    return planAvDelay(document.video->delayMs, 0, rate.num, rate.den).videoFrames;
+}
+
+std::int64_t trackDelaySamples(Document const& document, AudioTrack const& track)
+{
+    auto const rate = documentRate(document);
+    return planAvDelay(document.video ? document.video->delayMs : 0, track.delayMs, rate.num, rate.den).audioSamples;
+}
+
+std::string delayProblem(Document const& document, std::int64_t historyNs)
+{
+    auto const rate = documentRate(document);
+    double const grainMs = 1000.0 * rate.den / rate.num;
+    double const historyMs = static_cast<double>(historyNs) / 1e6;
+    // The read offset (2 grains) and one grain of margin stay in the history too.
+    double const reserveMs = (EgressSettings{}.readOffsetGrains + 1) * grainMs;
+    auto const check = [&](double delayMs, std::string const& what) -> std::string {
+        if (delayMs + reserveMs > historyMs + 1e-6)
+        {
+            std::ostringstream out;
+            out << what << " " << delayMs << " ms is deeper than the MXL history holds (" << historyMs << " ms history, at most " << std::max(0.0, historyMs - reserveMs)
+                << " ms of delay; raise MXL_HISTORY_DURATION_MS)";
+            return out.str();
+        }
+        return {};
+    };
+    if (document.video)
+    {
+        auto const plan = planAvDelay(document.video->delayMs, 0, rate.num, rate.den);
+        if (auto problem = check(plan.videoMs, "video.delay_ms"); !problem.empty())
+        {
+            return problem;
+        }
+    }
+    for (auto const& track : document.audioTracks)
+    {
+        double const ms = static_cast<double>(trackDelaySamples(document, track)) / 48.0;
+        if (auto problem = check(ms, "audio track " + track.id + " delay_ms"); !problem.empty())
+        {
+            return problem;
+        }
+    }
+    return {};
 }
 
 EgressSettings egressSettings(Video const& video)

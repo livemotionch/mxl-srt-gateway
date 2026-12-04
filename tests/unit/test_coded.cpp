@@ -787,3 +787,42 @@ TEST_CASE("coded: MXL sequence gap and writer restart")
     }
 }
 #endif
+
+TEST_CASE("encoder document: A/V delays, live signature, history check")
+{
+    auto const doc = encoder::parseDocument(R"({
+      "video": {"rate": "50", "delay_ms": 30},
+      "audio_tracks": [
+        {"id": "de", "routes": [{"receiver": 1, "channel": 1}, {"receiver": 1, "channel": 2}], "delay_ms": 80},
+        {"id": "en", "routes": [{"receiver": 2, "channel": 1}, {"receiver": 2, "channel": 2}]}
+      ]})");
+    REQUIRE(doc.video);
+    CHECK(doc.video->delayMs == 30);
+    CHECK(doc.audioTracks[0].delayMs == 80);
+    CHECK(doc.audioTracks[1].delayMs == 0);
+    CHECK(encoder::videoDelayFrames(doc) == 2);
+    // 80 ms + the video's 10 ms excess; the other track gets the excess only.
+    CHECK(encoder::trackDelaySamples(doc, doc.audioTracks[0]) == 90 * 48);
+    CHECK(encoder::trackDelaySamples(doc, doc.audioTracks[1]) == 10 * 48);
+    auto const again = encoder::parseDocument(encoder::documentJson(doc));
+    CHECK(again.video->delayMs == 30);
+    CHECK(again.audioTracks[0].delayMs == 80);
+
+    auto other = doc;
+    other.video->delayMs = 0;
+    other.audioTracks[0].delayMs = 0;
+    CHECK(encoder::videoJson(*other.video, false) == encoder::videoJson(*doc.video, false));
+    CHECK(encoder::trackJson(other.audioTracks[0], false) == encoder::trackJson(doc.audioTracks[0], false));
+    CHECK(encoder::videoJson(*other.video) != encoder::videoJson(*doc.video));
+
+    CHECK(encoder::delayProblem(doc, 1000000000).empty());
+    auto deep = doc;
+    deep.audioTracks[0].delayMs = 950;
+    CHECK_FALSE(encoder::delayProblem(deep, 1000000000).empty());
+    CHECK(encoder::delayProblem(deep, 2000000000).empty());
+
+    CHECK_THROWS_AS(encoder::parseDocument(R"({"video":{"delay_ms":-1}})"), encoder::DocumentError);
+    CHECK_THROWS_AS(encoder::parseDocument(R"({"video":{"delay_ms":1001}})"), encoder::DocumentError);
+    CHECK_THROWS_AS(encoder::parseDocument(R"({"audio_tracks":[{"id":"a","layout":"mono","routes":[{"receiver":1,"channel":1}],"delay_ms":"x"}]})"),
+        encoder::DocumentError);
+}
