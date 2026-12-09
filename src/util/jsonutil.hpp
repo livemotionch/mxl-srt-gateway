@@ -58,10 +58,17 @@ inline picojson::value fieldValue(picojson::value const& value, std::string cons
     return item ? std::move(*item) : picojson::value();
 }
 
+// True when `key` is there with a value other than null: a null is no value, everywhere (a document's
+// `"passphrase": null` keeps the passphrase like a missing key; it does not clear it).
 inline bool has(picojson::value const& value, std::string const& key)
 {
     auto const* obj = objectPtr(value);
-    return obj != nullptr && obj->find(key) != obj->end();
+    if (obj == nullptr)
+    {
+        return false;
+    }
+    auto const it = obj->find(key);
+    return it != obj->end() && !it->second.is<picojson::null>();
 }
 
 inline std::string asString(picojson::value const& value, std::string const& fallback = {})

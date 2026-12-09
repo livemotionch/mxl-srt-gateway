@@ -1664,7 +1664,7 @@ namespace
 // egress audio tracks, a backup endpoint, av) and a passphrase that the export does not carry.
 ConfigStore importStore()
 {
-    auto loaded = loadFromSources({{"LOG_LEVEL", "info"}, {"HOST_ID", "livemixer-dev"}},
+    auto loaded = loadFromSources({{"LOG_LEVEL", "info"}, {"HOST_ID", "livemixer-dev"}, {"SRT_PEER_URL_HOST", "srt.example.net"}},
         "[{\"direction\":\"ingest\",\"enabled\":true,\"id\":\"srt-1\",\"label\":\"srt-1\","
         "\"srt\":{\"latency_ms\":120,\"local_port\":9000,\"mode\":\"listener\",\"passphrase\":\"correct horse battery\"},"
         "\"backup\":{\"enabled\":false,\"endpoint\":{\"mode\":\"listener\",\"passphrase\":\"backup horse battery\"}},"
@@ -1714,6 +1714,9 @@ TEST_CASE("import: the gateway's own export imports back as a clean no-op")
     CHECK(channelsOf(store) == before);
     CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
     CHECK(store.config().channels[0].backup.endpoint.passphrase == "backup horse battery");
+    CHECK(store.config().peerUrlHost == "srt.example.net");
+    CHECK(exported.find("\"SRT_PEER_URL_HOST\":\"srt.example.net\"") != std::string::npos);
+    CHECK(configToEnv(store.config()).find("SRT_PEER_URL_HOST=srt.example.net\n") != std::string::npos);
     CHECK_FALSE(store.snapshot().restartRequired);
     CHECK(withoutOrigin(configToJson(store.snapshot(), false)) == withoutOrigin(exported));
     // And again, with the secrets in it.
@@ -1768,6 +1771,20 @@ TEST_CASE("import: a changed channel, channels added and removed, a changed glob
     store.importJson(picojson::value(root).serialize());
     CHECK(store.config().logLevel == "debug");
     CHECK_FALSE(store.snapshot().restartRequired);
+    // SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS are read on every use: no restart either.
+    root.get<picojson::object>()["SRT_PEER_URL_HOST"] = picojson::value(std::string("edge.example.net"));
+    root.get<picojson::object>()["WIDGET_FRAME_ANCESTORS"] = picojson::value(std::string("'self' https://designer.example"));
+    store.importJson(picojson::value(root).serialize());
+    CHECK(store.config().peerUrlHost == "edge.example.net");
+    CHECK(store.config().widgetFrameAncestors == "'self' https://designer.example");
+    CHECK_FALSE(store.snapshot().restartRequired);
+    store.replaceGlobals({{"SRT_PEER_URL_HOST", "other.example.net"}, {"WIDGET_FRAME_ANCESTORS", "'none'"}});
+    CHECK_FALSE(store.snapshot().restartRequired);
+    CHECK_FALSE(isRestartKey("LOG_LEVEL"));
+    CHECK_FALSE(isRestartKey("SRT_PEER_URL_HOST"));
+    CHECK_FALSE(isRestartKey("WIDGET_FRAME_ANCESTORS"));
+    CHECK(isRestartKey("NMOS_PORT"));
+    CHECK(isRestartKey("WEB_PORT"));
     root.get<picojson::object>()["NMOS_PORT"] = picojson::value(19011.0);
     store.importJson(picojson::value(root).serialize());
     CHECK(store.config().nmosPort == 19011);
@@ -1813,4 +1830,65 @@ TEST_CASE("PUT of a channel and of the settings: the same document twice is a no
     store.replaceGlobals({{"HOST_ID", "livemixer-dev"}, {"LOG_LEVEL", "info"}});
     CHECK(channelsOf(store) == before);
     CHECK_FALSE(store.snapshot().restartRequired);
+}
+
+TEST_CASE("import: an internet-exposed channel imports from the gateway's own export (no secrets)")
+{
+    ConfigStore store(loadFromSources({},
+        "[{\"id\":\"pub\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\",\"local_port\":9001,\"exposure\":\"internet\","
+        "\"passphrase\":\"correct horse battery\",\"accepted_streamids\":[\"cam1\"]},"
+        "\"backup\":{\"enabled\":true,\"endpoint\":{\"mode\":\"listener\",\"local_port\":9002,\"exposure\":\"internet\","
+        "\"passphrase\":\"backup horse battery\",\"accepted_streamids\":[\"cam1b\"]}}}]",
+        {{"SRT_PORT_RANGE", "9000-9099"}}));
+    auto const before = channelsOf(store);
+    auto const exported = configToJson(store.snapshot(), false);
+    CHECK(exported.find("horse") == std::string::npos);
+    store.importJson(exported);
+    CHECK(channelsOf(store) == before);
+    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
+    CHECK(store.config().channels[0].backup.endpoint.passphrase == "backup horse battery");
+    CHECK_FALSE(store.snapshot().restartRequired);
+
+    // A channel document without srt or backup at all keeps them too.
+    store.importJson("{\"SRT_PORT_RANGE\":\"9000-9099\",\"channels\":[{\"id\":\"pub\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\","
+                     "\"local_port\":9001,\"exposure\":\"internet\",\"accepted_streamids\":[\"cam1\"]}}]}");
+    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
+    CHECK(store.config().channels[0].backup.endpoint.passphrase == "backup horse battery");
+    CHECK_FALSE(store.config().channels[0].backup.enabled);
+    auto const current = channelsOf(store);
+
+    // An explicit empty passphrase clears it, and that is rejected for an internet channel: nothing changes.
+    CHECK_THROWS_AS(store.importJson("{\"channels\":[{\"id\":\"pub\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\",\"local_port\":9001,"
+                                     "\"exposure\":\"internet\",\"accepted_streamids\":[\"cam1\"],\"passphrase\":\"\"}}]}"),
+        ConfigError);
+    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
+    // A new internet channel without a passphrase is still rejected.
+    CHECK_THROWS_AS(store.importJson("{\"SRT_PORT_RANGE\":\"9000-9099\",\"channels\":[{\"id\":\"new\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\","
+                                     "\"local_port\":9003,\"exposure\":\"internet\",\"accepted_streamids\":[\"x\"]}}]}"),
+        ConfigError);
+    CHECK(channelsOf(store) == current);
+}
+
+TEST_CASE("null is no value in a channel document: PUT/POST keep passphrase, accepted_streamids, peer_allow")
+{
+    auto store = importStore();
+    store.upsertChannel("{\"id\":\"srt-1\",\"srt\":{\"accepted_streamids\":[\"a\",\"b\"],\"peer_allow\":[\"10.0.0.0/8\"]}}");
+    auto const before = channelsOf(store);
+    store.upsertChannel("{\"id\":\"srt-1\",\"srt\":{\"passphrase\":null,\"accepted_streamids\":null,\"peer_allow\":null},"
+                        "\"backup\":{\"endpoint\":{\"passphrase\":null}},\"audio_outputs\":null,\"program\":{\"audio_pids\":null},"
+                        "\"egress\":{\"streams\":null,\"audio_tracks\":null}}");
+    CHECK(channelsOf(store) == before);
+    auto channel = store.config().channels[0];
+    CHECK(channel.srt.passphrase == "correct horse battery");
+    CHECK(channel.backup.endpoint.passphrase == "backup horse battery");
+    CHECK(channel.srt.acceptedStreamIds == std::vector<std::string>{"a", "b"});
+    CHECK(channel.srt.peerAllow == std::vector<std::string>{"10.0.0.0/8"});
+    // Empty values do clear.
+    store.upsertChannel("{\"id\":\"srt-1\",\"srt\":{\"passphrase\":\"\",\"accepted_streamids\":[],\"peer_allow\":[]}}");
+    channel = store.config().channels[0];
+    CHECK(channel.srt.passphrase.empty());
+    CHECK(channel.srt.acceptedStreamIds.empty());
+    CHECK(channel.srt.peerAllow.empty());
+    CHECK_FALSE(json::has(json::parse("{\"a\":null}", nullptr), "a"));
+    CHECK(json::has(json::parse("{\"a\":0}", nullptr), "a"));
 }

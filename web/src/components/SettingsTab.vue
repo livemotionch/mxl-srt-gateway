@@ -49,6 +49,7 @@ const DESCRIPTIONS = {
 };
 const ALIASES = ["SRTGW_PUBLIC_IP", "SRTGW_HISTORY_DURATION_NS"];
 const META = ["origin", "restart_required", "channels"];
+const LIVE = ["LOG_LEVEL", "SRT_PEER_URL_HOST", "WIDGET_FRAME_ANCESTORS"];
 
 const settings = computed(() => {
   const config = live.config || {};
@@ -63,7 +64,8 @@ const settings = computed(() => {
         origin,
         // Without a configuration file a restart forgets a saved value, so only LOG_LEVEL (at once) is worth saving.
         editable: origin !== "env" && !ALIASES.includes(key) && (hasConfigFile.value || key === "LOG_LEVEL"),
-        restart: key !== "LOG_LEVEL",
+        // Applied at once (isRestartKey in src/config/config.cpp): LOG_LEVEL, SRT_PEER_URL_HOST, WIDGET_FRAME_ANCESTORS.
+        restart: !LIVE.includes(key),
       };
     });
 });
@@ -132,8 +134,8 @@ async function doImport() {
       kind: "ok",
       text:
         importKind.value === "json"
-          ? "Imported. The channels apply now; the other settings after a restart. Passphrases the document does not carry were kept."
-          : "Imported. The settings apply after a restart (LOG_LEVEL at once).",
+          ? "Imported. The channels, LOG_LEVEL, SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS apply now; a changed other setting after a restart. Passphrases the document does not carry were kept."
+          : "Imported. A changed setting applies after a restart (LOG_LEVEL, SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS at once).",
     };
     importDraft.text = "";
     loadExport();

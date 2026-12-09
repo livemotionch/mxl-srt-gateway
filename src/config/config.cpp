@@ -324,7 +324,10 @@ std::vector<std::string> globalKeys()
 
 bool isRestartKey(std::string const& key)
 {
-    return key != "LOG_LEVEL";
+    // Read from the store on every use: LOG_LEVEL (set by the API at once), SRT_PEER_URL_HOST (the
+    // peer_url of the status and of GET /channels/:id/peer-url) and WIDGET_FRAME_ANCESTORS (every
+    // /widgets answer). Everything else is taken when the gateway starts.
+    return key != "LOG_LEVEL" && key != "SRT_PEER_URL_HOST" && key != "WIDGET_FRAME_ANCESTORS";
 }
 
 AccessPolicy policyFor(SrtEndpointConfig const& endpoint)
@@ -1142,6 +1145,7 @@ std::string configToJson(LoadedConfig const& loaded, bool includeSecrets)
     add("LOG_LEVEL", cfg.logLevel);
     add("NMOS_HOST_ADDRESS", cfg.hostAddress);
     add("SRTGW_PUBLIC_IP", cfg.hostAddress);
+    add("SRT_PEER_URL_HOST", cfg.peerUrlHost);
     obj["MXL_HISTORY_DURATION_MS"] = picojson::value(static_cast<double>(cfg.historyDurationNs / 1000000));
     obj["SRTGW_HISTORY_DURATION_NS"] = picojson::value(static_cast<double>(cfg.historyDurationNs));
     add("STATE_DIR", cfg.stateDir);
@@ -1196,6 +1200,7 @@ std::string configToEnv(Config const& config)
     out << "LOG_LEVEL=" << config.logLevel << "\n";
     out << "NMOS_HOST_ADDRESS=" << config.hostAddress << "\n";
     out << "SRTGW_PUBLIC_IP=" << config.hostAddress << "\n";
+    out << "SRT_PEER_URL_HOST=" << config.peerUrlHost << "\n";
     out << "MXL_HISTORY_DURATION_MS=" << (config.historyDurationNs / 1000000) << "\n";
     out << "STATE_DIR=" << config.stateDir << "\n";
     out << "SHUTDOWN_TIMEOUT_S=" << config.shutdownTimeoutS << "\n";

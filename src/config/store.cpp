@@ -278,47 +278,53 @@ void ConfigStore::importJson(std::string const& text)
     // over `json::field(root, "channels")->get<picojson::array>()`, an array inside a temporary that
     // was destroyed before the loop's first step: every import with channels read freed memory and
     // the gateway's own export segfaulted it.
-    auto const sent = json::fieldValue(root, "channels");
+    auto sent = json::fieldValue(root, "channels");
+    std::lock_guard const lock{mutex_};
+    // A passphrase that the import does not carry (an export without ?secrets=1 never does) stays.
+    // It goes into the channel's document before loadFromSources validates it, so a channel that
+    // needs one (exposure "internet") imports from the gateway's own export.
+    if (sent.is<picojson::array>())
+    {
+        for (auto& item : sent.get<picojson::array>())
+        {
+            if (!item.is<picojson::object>())
+            {
+                continue;
+            }
+            auto const id = json::fieldString(item, "id", "");
+            auto const old = std::find_if(loaded_.config.channels.begin(), loaded_.config.channels.end(),
+                [&](ChannelConfig const& channel) { return !id.empty() && channel.id == id; });
+            if (old == loaded_.config.channels.end())
+            {
+                continue;
+            }
+            // A missing or null sub-object becomes an object that holds only the passphrase.
+            auto object = [](picojson::object& parent, std::string const& key) -> picojson::object& {
+                auto& value = parent[key];
+                if (!value.is<picojson::object>())
+                {
+                    value = picojson::value(picojson::object{});
+                }
+                return value.get<picojson::object>();
+            };
+            auto& channel = item.get<picojson::object>();
+            if (!json::has(json::fieldValue(item, "srt"), "passphrase") && !old->srt.passphrase.empty())
+            {
+                object(channel, "srt")["passphrase"] = picojson::value(old->srt.passphrase);
+            }
+            if (!json::has(json::fieldValue(json::fieldValue(item, "backup"), "endpoint"), "passphrase") &&
+                !old->backup.endpoint.passphrase.empty())
+            {
+                object(object(channel, "backup"), "endpoint")["passphrase"] = picojson::value(old->backup.endpoint.passphrase);
+            }
+        }
+    }
     std::string channels;
     if (!sent.is<picojson::null>())
     {
         channels = sent.serialize();
     }
-    std::lock_guard const lock{mutex_};
     auto reloaded = loadFromSources(globals, channels, loaded_.env);
-    for (auto& channel : reloaded.config.channels)
-    {
-        // A passphrase that the import does not carry (an export without ?secrets=1 never does) stays.
-        bool passphraseSent = false;
-        bool backupPassphraseSent = false;
-        if (sent.is<picojson::array>())
-        {
-            for (auto const& item : sent.get<picojson::array>())
-            {
-                if (json::fieldString(item, "id", "") != channel.id)
-                {
-                    continue;
-                }
-                passphraseSent = json::field(json::fieldValue(item, "srt"), "passphrase").has_value();
-                backupPassphraseSent = json::field(json::fieldValue(json::fieldValue(item, "backup"), "endpoint"), "passphrase").has_value();
-            }
-        }
-        for (auto const& old : loaded_.config.channels)
-        {
-            if (old.id != channel.id)
-            {
-                continue;
-            }
-            if (!passphraseSent)
-            {
-                channel.srt.passphrase = old.srt.passphrase;
-            }
-            if (!backupPassphraseSent)
-            {
-                channel.backup.endpoint.passphrase = old.backup.endpoint.passphrase;
-            }
-        }
-    }
     reloaded.config.configFile = loaded_.config.configFile;
     // Importing the same config again (the stack loads every function's export with a production)
     // changes nothing and needs no restart; channels apply live.

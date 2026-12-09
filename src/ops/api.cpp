@@ -195,6 +195,8 @@ HttpResponse Api::handle(HttpRequest const& request) const
                 {
                     store_.importJson(request.body);
                 }
+                // LOG_LEVEL applies at once, as on PUT /config (an import no longer flags a restart for it).
+                log::setLevel(store_.config().logLevel);
                 return text(200, configToJson(store_.snapshot(), false));
             }
             if (path.size() == 3 && path[2] == "channels" && request.method == "GET")
