@@ -95,6 +95,15 @@ RUN git init /tmp/ffmpeg \
         || { tail -n 150 ffbuild/config.log; exit 1; } ) \
     && make -j"$(nproc)" && make install && ldconfig
 
+# libmxl-gpu (GPU copies of MXL flows, MIT): the gateway dlopens it to publish the GPU copy of
+# an NVDEC ingest's video (GPU_FLOWS). It loads libcuda and libmxl at run time itself.
+ARG MXL_GPU_REF=v0.2.0
+RUN git clone --depth 1 --branch "${MXL_GPU_REF}" https://github.com/livemotionch/mxl-gpu.git /tmp/mxl-gpu \
+    && cmake -S /tmp/mxl-gpu -B /tmp/mxl-gpu/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DMXL_GPU_BUILD_AGENT=OFF -DMXL_GPU_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX=/opt/mxl-gpu \
+    && cmake --build /tmp/mxl-gpu/build \
+    && cmake --install /tmp/mxl-gpu/build
+
 COPY . /src
 COPY --from=webui /web/dist /src/web/dist
 # UNIT_TESTS=0 skips the unit tests (Livemotion's image builds: build and a smoke test only).
@@ -117,6 +126,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 COPY --from=build /opt/mxl/lib/ /usr/local/lib/
 COPY --from=build /tmp/mxl/build/vcpkg_installed/x64-linux/lib/ /usr/local/lib/
 COPY --from=build /usr/local/lib/ /usr/local/lib/
+COPY --from=build /opt/mxl-gpu/lib/libmxl-gpu.so* /usr/local/lib/
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
 RUN ldconfig \
     && if ! getent passwd 1000 >/dev/null; then \
@@ -143,6 +153,7 @@ ARG MXL_REF=ce5ac2bffa5d4cc14e1202d5a1ccca3b68f67ca3
 COPY --from=build /src/build/mxl-srt-gateway /usr/local/bin/mxl-srt-gateway
 COPY --from=build /src/build/mxl-srt-flow-writer /usr/local/bin/mxl-srt-flow-writer
 COPY --from=build /src/build/mxl-srt-flow-verify /usr/local/bin/mxl-srt-flow-verify
+COPY --from=build /src/build/mxl-srt-grain-hash /usr/local/bin/mxl-srt-grain-hash
 COPY --from=build /src/build/mxl-coded-probe /usr/local/bin/mxl-coded-probe
 LABEL io.dmf.mxl.revision="${MXL_REF}"
 LABEL org.opencontainers.image.title="mxl-srt-gateway"

@@ -588,6 +588,14 @@ const anyDirty = (id) => isDirty(id) || Boolean(routeEdits[id]);
             <dd>{{ num(s?.decode_fps, 1) }} fps · {{ s?.frames ?? 0 }} MXL frames</dd>
             <dt>Audio</dt>
             <dd>FIFO {{ num(s?.audio_fifo_ms) }} ms · drift {{ num(s?.audio_drift_ppm, 1) }} ppm</dd>
+            <template v-if="s?.gpu_flow">
+              <dt>GPU copy</dt>
+              <dd v-if="s.gpu_flow.state === 'active'" title="GPU_FLOWS: the video goes into the flow's GPU copy; RAM grains per GPU_FLOWS_HOST">
+                GPU {{ s.gpu_flow.gpu }} · {{ s.gpu_flow.slots }} slots · RAM {{ s.gpu_flow.host }} ({{ s.gpu_flow.host_written_now ? "written" : "skipped" }}:
+                {{ s.gpu_flow.host_written }} / {{ s.gpu_flow.host_skipped }}) · {{ num(s.gpu_flow.convert_ms, 2) }} + {{ num(s.gpu_flow.copy_ms, 2) }} ms
+              </dd>
+              <dd v-else>{{ s.gpu_flow.state }}{{ s.gpu_flow.reason ? ` (${s.gpu_flow.reason})` : "" }}</dd>
+            </template>
           </template>
           <dt>Repeat / drop</dt>
           <dd>{{ s?.repeats ?? 0 }} / {{ s?.drops ?? 0 }}</dd>

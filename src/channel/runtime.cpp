@@ -247,7 +247,10 @@ void ChannelManager::launch(ChannelConfig const& channel)
         auto decoder = channel.decoder.empty() ? config.decoder : channel.decoder;
         auto configured = channel;
         configured.announceAddress = config.hostAddress;
-        slot.ingest = std::make_unique<IngestPipeline>(configured, output_, ids_.videoFlow(channel), audioIds, decoder);
+        GpuFlowSettings gpuFlows;
+        gpuFlows.mode = config.gpuFlows;
+        gpuFlows.host = config.gpuFlowsHost;
+        slot.ingest = std::make_unique<IngestPipeline>(configured, output_, ids_.videoFlow(channel), audioIds, decoder, gpuFlows);
         }
     else
     {
@@ -633,6 +636,15 @@ std::string ChannelManager::channelJson(std::string const& id, bool wrapped) con
         }
         out << "]";
     }
+    if (status.hasGpuFlow)
+    {
+        // The video flow's GPU copy (GPU_FLOWS, Livemotion).
+        auto const& g = status.gpuFlow;
+        out << ",\"gpu_flow\":{\"state\":\"" << g.state << "\",\"reason\":\"" << jsonEscape(g.reason) << "\",\"host\":\"" << g.host
+            << "\",\"host_written_now\":" << (g.hostWanted ? "true" : "false") << ",\"gpu\":" << g.gpu << ",\"slots\":" << g.slots
+            << ",\"generation\":" << g.generation << ",\"grains\":" << g.grains << ",\"host_written\":" << g.hostWritten << ",\"host_skipped\":" << g.hostSkipped
+            << ",\"grows\":" << g.grows << ",\"convert_ms\":" << g.convertMs << ",\"copy_ms\":" << g.copyMs << ",\"host_ms\":" << g.hostMs << "}";
+    }
     out << ",\"thumbnail\":\"/api/v1/channels/" << jsonEscape(id) << "/thumbnail\"}";
     return out.str();
 }
@@ -698,6 +710,20 @@ ProcessMetrics ChannelManager::metrics() const
             item.avAudioDelayMs = plan.audioMs;
         }
         item.decoder = status.decoder;
+        if (status.hasGpuFlow)
+        {
+            auto const& g = status.gpuFlow;
+            item.hasGpuFlow = true;
+            item.gpuFlowActive = g.state == "active" ? 1 : 0;
+            item.gpuFlowGrains = g.grains;
+            item.gpuFlowHostWritten = g.hostWritten;
+            item.gpuFlowHostSkipped = g.hostSkipped;
+            item.gpuFlowSlots = g.slots;
+            item.gpuFlowGrows = g.grows;
+            item.gpuFlowConvertMs = g.convertMs;
+            item.gpuFlowCopyMs = g.copyMs;
+            item.gpuFlowHostMs = g.hostMs;
+        }
         item.encoder = status.encoder;
         item.sourceFormat = status.sourceFormat;
         item.targetFormat = status.targetFormat;

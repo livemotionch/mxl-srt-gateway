@@ -21,6 +21,8 @@ std::map<std::string, std::string> globalValues(Config const& config)
         {"MXL_OUTPUT_DOMAIN_ID", config.mxlOutputDomainId},
         {"DECODER", config.decoder},
         {"ENCODER", config.encoder},
+        {"GPU_FLOWS", config.gpuFlows},
+        {"GPU_FLOWS_HOST", config.gpuFlowsHost},
         {"SRT_PORT_RANGE", std::to_string(config.srtPortMin) + "-" + std::to_string(config.srtPortMax)},
         {"NMOS_REGISTRY_ADDRESS", config.nmosRegistryAddress},
         {"NMOS_REGISTRY_PORT", std::to_string(config.nmosRegistryPort)},

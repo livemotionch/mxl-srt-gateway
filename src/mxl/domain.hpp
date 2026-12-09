@@ -90,8 +90,22 @@ public:
     bool write(std::uint64_t index, std::uint8_t const* data, std::size_t size, bool invalid);
     // Fills the grain in place: `fill` gets the payload and its size.
     bool writeWith(std::uint64_t index, std::function<void(std::uint8_t*, std::size_t)> const& fill);
+    // For a GPU copy's host grains (GPU_FLOWS): `fill` writes the payload and returns true, or
+    // the grain is committed MXL_GRAIN_FLAG_INVALID with validSlices = totalSlices (its index
+    // and time still count) when `fill` is empty or returns false.
+    bool writeOrInvalid(std::uint64_t index, std::function<bool(std::uint8_t*, std::size_t)> const& fill);
+    [[nodiscard]] std::string const& flowId() const;
+    [[nodiscard]] std::string const& domainPath() const;
+    // Payload bytes of a grain (slice size × rows of a frame or field); 0 without MXL.
+    [[nodiscard]] std::size_t grainSize() const;
+#if SRTGW_WITH_MXL
+    [[nodiscard]] mxlInstance instance() const;
+#endif
 
 private:
+    std::string flowId_;
+    std::string domainPath_;
+    std::size_t grainSize_ = 0;
 #if SRTGW_WITH_MXL
     MxlDomain& domain_;
     mxlFlowWriter writer_ = nullptr;

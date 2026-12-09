@@ -247,8 +247,10 @@ mxlInstance MxlDomain::instance() const
 #endif
 
 MxlVideoWriter::MxlVideoWriter(MxlDomain& domain, std::string flowId, std::string label, std::string group, VideoFormat const& format)
+    : flowId_(flowId)
+    , domainPath_(domain.path())
 #if SRTGW_WITH_MXL
-    : domain_(domain)
+    , domain_(domain)
 #endif
 {
 #if SRTGW_WITH_MXL
@@ -260,13 +262,56 @@ MxlVideoWriter::MxlVideoWriter(MxlDomain& domain, std::string flowId, std::strin
     {
         throw std::runtime_error("video flow writer failed for " + flowId);
     }
+    // An interlaced flow's grain is one field.
+    auto const rows = static_cast<std::size_t>(format.interlaced ? format.height / 2 : format.height);
+    grainSize_ = static_cast<std::size_t>(info.discrete.sliceSizes[0]) * rows;
     log::info("mxl_video_writer", {{"flow", flowId}, {"created", created ? "true" : "false"}});
 #else
-    (void)domain;
-    (void)flowId;
     (void)label;
     (void)group;
     (void)format;
+#endif
+}
+
+std::string const& MxlVideoWriter::flowId() const
+{
+    return flowId_;
+}
+
+std::string const& MxlVideoWriter::domainPath() const
+{
+    return domainPath_;
+}
+
+std::size_t MxlVideoWriter::grainSize() const
+{
+    return grainSize_;
+}
+
+#if SRTGW_WITH_MXL
+mxlInstance MxlVideoWriter::instance() const
+{
+    return domain_.instance();
+}
+#endif
+
+bool MxlVideoWriter::writeOrInvalid(std::uint64_t index, std::function<bool(std::uint8_t*, std::size_t)> const& fill)
+{
+#if SRTGW_WITH_MXL
+    mxlGrainInfo info{};
+    std::uint8_t* payload = nullptr;
+    if (mxlFlowWriterOpenGrain(writer_, index, &info, &payload) != MXL_STATUS_OK || payload == nullptr)
+    {
+        return false;
+    }
+    bool const written = fill && fill(payload, static_cast<std::size_t>(info.grainSize));
+    info.flags = written ? 0 : MXL_GRAIN_FLAG_INVALID;
+    info.validSlices = info.totalSlices;
+    return mxlFlowWriterCommitGrain(writer_, &info) == MXL_STATUS_OK;
+#else
+    (void)index;
+    (void)fill;
+    return false;
 #endif
 }
 

@@ -136,6 +136,10 @@ struct Config
     std::string mxlOutputDomainId;
     std::string decoder = "auto";
     std::string encoder = "auto";
+    // GPU copies of the ingest video flows (Livemotion, mxl-gpu): auto | off, and their host
+    // grains: on-demand | always.
+    std::string gpuFlows = "auto";
+    std::string gpuFlowsHost = "on-demand";
     int srtPortMin = 9000;
     int srtPortMax = 9099;
     std::string nmosRegistryAddress;

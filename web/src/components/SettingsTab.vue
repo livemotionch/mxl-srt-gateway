@@ -12,7 +12,7 @@ const exportMsg = ref("");
 const importMsg = ref({ kind: "", text: "" });
 
 const GROUPS = [
-  { title: "Codecs and SRT", test: /^(DECODER|ENCODER|SRT_PORT_RANGE)$/ },
+  { title: "Codecs and SRT", test: /^(DECODER|ENCODER|GPU_FLOWS|GPU_FLOWS_HOST|SRT_PORT_RANGE)$/ },
   { title: "NMOS", test: /^(NMOS_|HOST_ID|SRTGW_PUBLIC_IP)/ },
   { title: "MXL", test: /^(MXL_|SRTGW_HISTORY)/ },
   { title: "Process", test: /./ },
@@ -33,6 +33,8 @@ const DESCRIPTIONS = {
   SHUTDOWN_TIMEOUT_S: "Bound on the work after SIGTERM.",
   DECODER: "auto (NVDEC when it works, else CPU), nvdec or cpu. Channels can override it.",
   ENCODER: "auto (NVENC when it works, else CPU), nvenc or cpu. Channels can override it.",
+  GPU_FLOWS: "auto: with NVDEC the ingest video stays on the GPU and is published as the flow's GPU copy (mxl-gpu); off: as 1.5.1-lm.3.",
+  GPU_FLOWS_HOST: "With GPU copies: on-demand writes the video to RAM only while a reader reads it from RAM (it sees the first grain empty); always writes every grain.",
   NMOS_SEED: "UUIDv5 seed of the node, device, flows, senders, receivers and domain id.",
   NMOS_LABEL: "Node and device label (empty: HOST_ID).",
   NMOS_TAGS: "Tags on the node and device: JSON object of string arrays.",

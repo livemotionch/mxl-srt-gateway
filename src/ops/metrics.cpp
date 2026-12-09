@@ -103,6 +103,18 @@ std::string renderMetrics(ProcessMetrics const& metrics)
         out << "mxl_srt_gateway_encode_latency_seconds_bucket{channel=\"" << id << "\",le=\"+Inf\"} " << channel.encodeLatencyCount << "\n";
         out << "mxl_srt_gateway_encode_latency_seconds_sum{channel=\"" << id << "\"} " << channel.encodeLatencySum << "\n";
         out << "mxl_srt_gateway_encode_latency_seconds_count{channel=\"" << id << "\"} " << channel.encodeLatencyCount << "\n";
+        if (channel.hasGpuFlow)
+        {
+            gauge(out, "gpu_flow_active", id, channel.gpuFlowActive);
+            counter(out, "gpu_flow_grains_total", id, channel.gpuFlowGrains);
+            out << "mxl_srt_gateway_gpu_flow_host_grains_total{channel=\"" << id << "\",written=\"true\"} " << channel.gpuFlowHostWritten << "\n";
+            out << "mxl_srt_gateway_gpu_flow_host_grains_total{channel=\"" << id << "\",written=\"false\"} " << channel.gpuFlowHostSkipped << "\n";
+            gauge(out, "gpu_flow_slots", id, channel.gpuFlowSlots);
+            counter(out, "gpu_flow_grows_total", id, channel.gpuFlowGrows);
+            out << "mxl_srt_gateway_gpu_flow_ms{channel=\"" << id << "\",step=\"convert\"} " << channel.gpuFlowConvertMs << "\n";
+            out << "mxl_srt_gateway_gpu_flow_ms{channel=\"" << id << "\",step=\"copy\"} " << channel.gpuFlowCopyMs << "\n";
+            out << "mxl_srt_gateway_gpu_flow_ms{channel=\"" << id << "\",step=\"host\"} " << channel.gpuFlowHostMs << "\n";
+        }
         for (auto const& [stream, upValue] : channel.codedInputs)
         {
             out << "mxl_srt_gateway_egress_coded_input_up{channel=\"" << id << "\",stream=\"" << stream << "\"} " << upValue << "\n";

@@ -95,6 +95,7 @@ if(SRTGW_HAVE_MEDIA)
         src/media/encode.cpp
         src/media/coded_egress.cpp
         src/media/cuda_convert.cpp
+        src/media/gpu_flow.cpp
         src/channel/runtime.cpp
         src/ops/httpserver.cpp
         src/ops/api.cpp
@@ -231,7 +232,9 @@ if(SRTGW_HAVE_MEDIA)
         target_link_libraries(mxl-srt-flow-verify PRIVATE srtgw-media)
         add_executable(mxl-srt-avsync-check tests/tools/avsync_check.cpp)
         target_link_libraries(mxl-srt-avsync-check PRIVATE srtgw-media)
-        install(TARGETS mxl-srt-gateway mxl-srt-flow-writer mxl-srt-flow-verify mxl-srt-avsync-check RUNTIME DESTINATION bin)
+        add_executable(mxl-srt-grain-hash tests/tools/grain_hash.cpp)
+        target_link_libraries(mxl-srt-grain-hash PRIVATE srtgw-media)
+        install(TARGETS mxl-srt-gateway mxl-srt-flow-writer mxl-srt-flow-verify mxl-srt-avsync-check mxl-srt-grain-hash RUNTIME DESTINATION bin)
     else()
         install(TARGETS mxl-srt-gateway RUNTIME DESTINATION bin)
     endif()

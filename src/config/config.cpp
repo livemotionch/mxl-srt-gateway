@@ -317,7 +317,7 @@ ChannelConfig defaultEgress(std::string const& id)
 
 std::vector<std::string> globalKeys()
 {
-    return {"HOST_ID", "MXL_DOMAIN_SCAN_PATH", "MXL_OUTPUT_DOMAIN_DIR", "MXL_OUTPUT_DOMAIN_ID", "DECODER", "ENCODER", "SRT_PORT_RANGE",
+    return {"HOST_ID", "MXL_DOMAIN_SCAN_PATH", "MXL_OUTPUT_DOMAIN_DIR", "MXL_OUTPUT_DOMAIN_ID", "DECODER", "ENCODER", "GPU_FLOWS", "GPU_FLOWS_HOST", "SRT_PORT_RANGE",
         "NMOS_REGISTRY_ADDRESS", "NMOS_REGISTRY_PORT", "NMOS_QUERY_ADDRESS", "NMOS_QUERY_PORT", "NMOS_DNS_SD", "NMOS_PORT", "NMOS_SEED",
         "NMOS_LABEL", "NMOS_TAGS", "WEB_PORT", "LOG_LEVEL", "NMOS_HOST_ADDRESS", "SRTGW_PUBLIC_IP", "MXL_HISTORY_DURATION_MS",
         "SRTGW_HISTORY_DURATION_NS", "SRT_PEER_URL_HOST", "STATE_DIR", "SHUTDOWN_TIMEOUT_S", "MXL_CLEANUP_ON_EXIT", "WIDGET_FRAME_ANCESTORS"};
@@ -353,6 +353,14 @@ void validateConfig(Config const& config)
     if (!oneOf(config.encoder, {"auto", "nvenc", "cpu"}))
     {
         error += "ENCODER must be auto, nvenc or cpu; ";
+    }
+    if (!oneOf(config.gpuFlows, {"auto", "off"}))
+    {
+        error += "GPU_FLOWS must be auto or off; ";
+    }
+    if (!oneOf(config.gpuFlowsHost, {"on-demand", "always"}))
+    {
+        error += "GPU_FLOWS_HOST must be on-demand or always; ";
     }
     if (config.webPort < 1 || config.webPort > 65535)
     {
@@ -618,6 +626,8 @@ LoadedConfig loadFromSources(std::map<std::string, std::string> const& fileValue
     loaded.config.mxlDomainScanPath = take("MXL_DOMAIN_SCAN_PATH", "/Volumes/mxl");
     loaded.config.decoder = lower(take("DECODER", "auto"));
     loaded.config.encoder = lower(take("ENCODER", "auto"));
+    loaded.config.gpuFlows = lower(take("GPU_FLOWS", "auto"));
+    loaded.config.gpuFlowsHost = lower(take("GPU_FLOWS_HOST", "on-demand"));
     loaded.config.nmosRegistryAddress = take("NMOS_REGISTRY_ADDRESS", "");
     loaded.config.nmosRegistryPort = envInt({{"NMOS_REGISTRY_PORT", take("NMOS_REGISTRY_PORT", "3210")}}, "NMOS_REGISTRY_PORT", 3210, &error);
     loaded.config.nmosQueryAddress = take("NMOS_QUERY_ADDRESS", "");
@@ -1148,6 +1158,8 @@ std::string configToJson(LoadedConfig const& loaded, bool includeSecrets)
     add("MXL_OUTPUT_DOMAIN_ID", cfg.mxlOutputDomainId);
     add("DECODER", cfg.decoder);
     add("ENCODER", cfg.encoder);
+    add("GPU_FLOWS", cfg.gpuFlows);
+    add("GPU_FLOWS_HOST", cfg.gpuFlowsHost);
     add("SRT_PORT_RANGE", std::to_string(cfg.srtPortMin) + "-" + std::to_string(cfg.srtPortMax));
     add("NMOS_REGISTRY_ADDRESS", cfg.nmosRegistryAddress);
     obj["NMOS_REGISTRY_PORT"] = picojson::value(static_cast<double>(cfg.nmosRegistryPort));
@@ -1215,6 +1227,8 @@ std::string configToEnv(Config const& config)
     out << "MXL_OUTPUT_DOMAIN_ID=" << config.mxlOutputDomainId << "\n";
     out << "DECODER=" << config.decoder << "\n";
     out << "ENCODER=" << config.encoder << "\n";
+    out << "GPU_FLOWS=" << config.gpuFlows << "\n";
+    out << "GPU_FLOWS_HOST=" << config.gpuFlowsHost << "\n";
     out << "SRT_PORT_RANGE=" << config.srtPortMin << "-" << config.srtPortMax << "\n";
     out << "NMOS_REGISTRY_ADDRESS=" << config.nmosRegistryAddress << "\n";
     out << "NMOS_REGISTRY_PORT=" << config.nmosRegistryPort << "\n";

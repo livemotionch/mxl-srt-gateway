@@ -15,6 +15,7 @@ extern "C"
 #include <libavutil/hwcontext_cuda.h>
 }
 
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -276,6 +277,172 @@ bool toV210(AVFrame const* frame, bool interlaced, std::vector<std::uint8_t>& ou
     return true;
 }
 
+class DevicePool : public std::enable_shared_from_this<DevicePool>
+{
+public:
+    ~DevicePool()
+    {
+        for (auto const& buffer : free_)
+        {
+            release(buffer);
+        }
+    }
+
+    // A buffer of `bytes` in `context`, zeroed when new (the row padding stays zero).
+    std::shared_ptr<DeviceV210 const> acquire(CUcontext context, std::size_t bytes, CUstream stream)
+    {
+        DeviceV210 buffer;
+        std::vector<DeviceV210> stale;
+        {
+            std::lock_guard const lock{mu_};
+            for (auto it = free_.begin(); it != free_.end();)
+            {
+                if (it->context != context || it->bytes != bytes)
+                {
+                    // Another format (or decoder): not used again.
+                    stale.push_back(*it);
+                    it = free_.erase(it);
+                }
+                else if (buffer.pointer == 0)
+                {
+                    buffer = *it;
+                    it = free_.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+        for (auto const& old : stale)
+        {
+            release(old);
+        }
+        if (buffer.pointer == 0)
+        {
+            auto* cu = driver();
+            CUdeviceptr pointer = 0;
+            if (cu->cuMemAlloc(&pointer, bytes) != CUDA_SUCCESS)
+            {
+                return nullptr;
+            }
+            if (cu->cuMemsetD8Async(pointer, 0, bytes, stream) != CUDA_SUCCESS)
+            {
+                cu->cuMemFree(pointer);
+                return nullptr;
+            }
+            buffer.context = context;
+            buffer.pointer = pointer;
+            buffer.bytes = bytes;
+        }
+        auto self = shared_from_this();
+        return std::shared_ptr<DeviceV210 const>(new DeviceV210(buffer), [self](DeviceV210 const* done) {
+            self->giveBack(*done);
+            delete done;
+        });
+    }
+
+private:
+    void giveBack(DeviceV210 const& buffer)
+    {
+        {
+            std::lock_guard const lock{mu_};
+            // The queue never keeps more than a few dozen frames.
+            if (free_.size() < 64)
+            {
+                free_.push_back(buffer);
+                return;
+            }
+        }
+        release(buffer);
+    }
+
+    static void release(DeviceV210 const& buffer)
+    {
+        auto* cu = driver();
+        ContextScope const scope(cu, static_cast<CUcontext>(buffer.context));
+        if (scope)
+        {
+            cu->cuMemFree(buffer.pointer);
+        }
+    }
+
+    std::mutex mu_;
+    std::vector<DeviceV210> free_;
+};
+
+std::shared_ptr<DevicePool> newDevicePool()
+{
+    return std::make_shared<DevicePool>();
+}
+
+std::shared_ptr<DeviceV210 const> toV210Device(AVFrame const* frame, bool interlaced, std::shared_ptr<DevicePool> const& pool, double* gpuMs)
+{
+    AVHWFramesContext const* frames = nullptr;
+    auto const* device = deviceOf(frame, &frames);
+    auto* cu = driver();
+    if (pool == nullptr || device == nullptr || cu == nullptr || (frames->sw_format != AV_PIX_FMT_NV12 && frames->sw_format != AV_PIX_FMT_P010))
+    {
+        return nullptr;
+    }
+    ContextScope const scope(cu, device->cuda_ctx);
+    auto const* k = scope ? kernels(device->cuda_ctx) : nullptr;
+    if (k == nullptr)
+    {
+        return nullptr;
+    }
+    auto const started = std::chrono::steady_clock::now();
+    int width = frame->width;
+    int height = frame->height;
+    int rowBytes = static_cast<int>(v210Stride(width));
+    std::size_t const bytes = static_cast<std::size_t>(rowBytes) * static_cast<std::size_t>(height);
+    auto picture = pool->acquire(device->cuda_ctx, bytes, device->stream);
+    if (picture == nullptr)
+    {
+        return nullptr;
+    }
+    auto* const target = const_cast<DeviceV210*>(picture.get());
+    target->rowBytes = static_cast<std::size_t>(rowBytes);
+    target->width = width;
+    target->height = height;
+    CUdeviceptr dst = picture->pointer;
+    CUdeviceptr luma = reinterpret_cast<CUdeviceptr>(frame->data[0]);
+    CUdeviceptr chroma = reinterpret_cast<CUdeviceptr>(frame->data[1]);
+    int lumaPitch = frame->linesize[0];
+    int chromaPitch = frame->linesize[1];
+    int fields = interlaced ? 1 : 0;
+    void* args[] = {&luma, &lumaPitch, &chroma, &chromaPitch, &width, &height, &fields, &dst, &rowBytes};
+    CUfunction const kernel = frames->sw_format == AV_PIX_FMT_P010 ? k->p010ToV210 : k->nv12ToV210;
+    // The decoder writes its frames on this stream; the writer thread copies the picture on
+    // its own stream, so wait here.
+    if (cu->cuLaunchKernel(kernel, groupBlocks(width), static_cast<unsigned>(height), 1, kBlock, 1, 1, 0, device->stream, args, nullptr) != CUDA_SUCCESS ||
+        cu->cuStreamSynchronize(device->stream) != CUDA_SUCCESS)
+    {
+        return nullptr;
+    }
+    if (gpuMs != nullptr)
+    {
+        *gpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    }
+    return picture;
+}
+
+bool download(DeviceV210 const& picture, std::vector<std::uint8_t>& out)
+{
+    auto* cu = driver();
+    if (cu == nullptr || picture.pointer == 0)
+    {
+        return false;
+    }
+    ContextScope const scope(cu, static_cast<CUcontext>(picture.context));
+    if (!scope)
+    {
+        return false;
+    }
+    out.resize(picture.bytes);
+    return cu->cuMemcpyDtoH(out.data(), picture.pointer, picture.bytes) == CUDA_SUCCESS;
+}
+
 bool toNv12(std::uint8_t const* v210, int width, int height, bool interlaced, AVFrame* frame)
 {
     AVHWFramesContext const* frames = nullptr;
@@ -332,6 +499,25 @@ bool toV210(AVFrame const*, bool, std::vector<std::uint8_t>&)
 }
 
 bool toNv12(std::uint8_t const*, int, int, bool, AVFrame*)
+{
+    return false;
+}
+
+class DevicePool
+{
+};
+
+std::shared_ptr<DevicePool> newDevicePool()
+{
+    return std::make_shared<DevicePool>();
+}
+
+std::shared_ptr<DeviceV210 const> toV210Device(AVFrame const*, bool, std::shared_ptr<DevicePool> const&, double*)
+{
+    return nullptr;
+}
+
+bool download(DeviceV210 const&, std::vector<std::uint8_t>&)
 {
     return false;
 }

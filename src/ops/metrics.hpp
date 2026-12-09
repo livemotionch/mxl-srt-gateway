@@ -53,6 +53,17 @@ struct ChannelMetrics
     std::string targetFormat;
     // Coded egress: (stream, up).
     std::vector<std::pair<std::string, int>> codedInputs;
+    // Ingest: the video flow's GPU copy (GPU_FLOWS).
+    bool hasGpuFlow = false;
+    int gpuFlowActive = 0;
+    std::uint64_t gpuFlowGrains = 0;
+    std::uint64_t gpuFlowHostWritten = 0;
+    std::uint64_t gpuFlowHostSkipped = 0;
+    std::uint32_t gpuFlowSlots = 0;
+    std::uint64_t gpuFlowGrows = 0;
+    double gpuFlowConvertMs = 0;
+    double gpuFlowCopyMs = 0;
+    double gpuFlowHostMs = 0;
 };
 
 struct ProcessMetrics

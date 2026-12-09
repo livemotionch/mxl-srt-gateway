@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config/config.hpp"
+#include "media/gpu_flow.hpp"
 #include "media/format.hpp"
 #include "mxl/domain.hpp"
 #include "ops/metrics.hpp"
@@ -98,6 +99,9 @@ struct PipelineStatus
     std::vector<CodedStreamStatus> coded;
     std::int64_t codedMuxrate = 0;
     std::uint64_t codedFillBytes = 0;
+    // Ingest: the video flow's GPU copy (GPU_FLOWS).
+    bool hasGpuFlow = false;
+    GpuFlowStatus gpuFlow;
 };
 
 struct FlowRoute
@@ -113,7 +117,8 @@ struct FlowRoute
 class IngestPipeline
 {
 public:
-    IngestPipeline(ChannelConfig config, std::shared_ptr<MxlDomain> domain, std::string videoFlow, std::vector<std::string> audioFlows, std::string decoder);
+    IngestPipeline(ChannelConfig config, std::shared_ptr<MxlDomain> domain, std::string videoFlow, std::vector<std::string> audioFlows, std::string decoder,
+        GpuFlowSettings gpuFlows = {});
     ~IngestPipeline();
     void start();
     void stop();
@@ -139,6 +144,12 @@ private:
     std::string videoFlow_;
     std::vector<std::string> audioFlows_;
     std::string decoderPref_;
+    GpuFlowSettings gpuFlows_;
+    // GPU_FLOWS=auto and libmxl-gpu with CUDA: NVDEC pictures stay on the GPU for the GPU copy.
+    bool gpuFlowsOn_ = false;
+    std::string gpuFlowsOff_;
+    // The GPU copy failed: the decode thread downloads its pictures again (as with GPU_FLOWS=off).
+    std::atomic<bool> gpuFlowsFailed_{false};
     std::atomic<bool> stop_{false};
     mutable std::mutex statusMu_;
     PipelineStatus status_;

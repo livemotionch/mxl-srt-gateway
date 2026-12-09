@@ -439,6 +439,8 @@ struct IngestPipeline::Shared
         std::shared_ptr<std::vector<std::uint8_t> const> bytes;
         // Or the decoded 8-bit 4:2:0 picture, which the writer packs straight into the grain.
         std::shared_ptr<AVFrame const> yuv;
+        // Or the v210 picture on the GPU (GPU_FLOWS): the writer copies it into the GPU copy.
+        std::shared_ptr<cudaconvert::DeviceV210 const> gpu;
         bool interlaced = false;
         std::int64_t ptsNs = 0;
         std::int64_t index = 0;
@@ -476,6 +478,10 @@ struct IngestPipeline::Shared
     std::int64_t videoJumpNs = 0;
     // Video packet arrival to its picture being ready (decoder, adaptation), smoothed.
     double codecDelayMs = 0;
+    // GPU copies: NV12/P010 → v210 on the GPU (ms, smoothed), and whether the adapter ends
+    // on the GPU (else its pictures are in host memory and there is no copy to fill).
+    double gpuConvertMs = 0;
+    bool gpuGraph = false;
     std::string decoder;
     std::string sourceFormat;
     VideoFormat source;
@@ -487,14 +493,32 @@ struct IngestPipeline::Shared
 };
 
 IngestPipeline::IngestPipeline(ChannelConfig config, std::shared_ptr<MxlDomain> domain, std::string videoFlow, std::vector<std::string> audioFlows,
-    std::string decoder)
+    std::string decoder, GpuFlowSettings gpuFlows)
     : config_(std::move(config))
     , domain_(std::move(domain))
     , videoFlow_(std::move(videoFlow))
     , audioFlows_(std::move(audioFlows))
     , decoderPref_(std::move(decoder))
+    , gpuFlows_(std::move(gpuFlows))
     , shared_(std::make_unique<Shared>())
 {
+    // GPU copies need NVDEC: with DECODER=cpu (or the channel's) nothing changes.
+    if (gpuFlows_.mode != "auto")
+    {
+        gpuFlowsOff_ = "gpu_flows_off";
+    }
+    else if (decoderPref_ == "cpu")
+    {
+        gpuFlowsOff_ = "cpu_decoder";
+    }
+    else if (!gpuflow::available(&gpuFlowsOff_))
+    {
+        log::info("gpu_flow_unavailable", {{"channel", config_.id}, {"reason", gpuFlowsOff_}});
+    }
+    else
+    {
+        gpuFlowsOn_ = true;
+    }
     status_.targetFormat = config_.target.label();
     status_.request = publicRequest(config_, config_.announceAddress.empty() ? config_.srt.localAddress : config_.announceAddress);
     setAvDelay(config_.avVideoDelayMs, config_.avAudioDelayMs);
@@ -1019,6 +1043,8 @@ void IngestPipeline::runIo()
         // writer packs the decoded picture straight into the grain.
         bool directPack = false;
         auto const pool = std::make_shared<BufferPool>();
+        // GPU copies (GPU_FLOWS): the v210 pictures stay on the GPU.
+        auto const devicePool = gpuFlowsOn_ ? cudaconvert::newDevicePool() : nullptr;
         // The graph ends on the GPU and its frames are packed to v210 there.
         bool graphOnGpu = false;
         bool outputInterlaced = false;
@@ -1199,6 +1225,7 @@ void IngestPipeline::runIo()
                             queueFrames = std::max<std::size_t>(8, static_cast<std::size_t>(std::ceil((config_.syncLatencyMs + 100) * frameHz / 1000.0)));
                             queueHz = frameHz;
                             std::lock_guard const lock{shared_->mediaMu};
+                            shared_->gpuGraph = graphOnGpu;
                             shared_->source = detected;
                             shared_->sourceKnown = true;
                             shared_->sourceFormat = detected.label();
@@ -1221,7 +1248,7 @@ void IngestPipeline::runIo()
                         }
                         // A converted picture to the writer thread, stamped on the TAI clock.
                         auto const publishPicture = [&](AVFrame const* picture, std::int64_t ptsNs, std::shared_ptr<std::vector<std::uint8_t> const> bytes,
-                                                        std::shared_ptr<AVFrame const> yuv) {
+                                                        std::shared_ptr<AVFrame const> yuv, std::shared_ptr<cudaconvert::DeviceV210 const> gpu = nullptr) {
                             auto const now = static_cast<std::int64_t>(taiNowNs());
                             std::int64_t const step = mapper.add(now - ptsNs);
                             if (step != 0)
@@ -1241,6 +1268,7 @@ void IngestPipeline::runIo()
                             adapted.index = frameIndex++;
                             adapted.bytes = std::move(bytes);
                             adapted.yuv = std::move(yuv);
+                            adapted.gpu = std::move(gpu);
                             adapted.interlaced = outputInterlaced;
                             if (AVFrameSideData* side = av_frame_get_side_data(picture, AV_FRAME_DATA_S12M_TIMECODE))
                             {
@@ -1301,6 +1329,29 @@ void IngestPipeline::runIo()
                                 while (av_buffersink_get_frame(sinkFilter, filtered) >= 0)
                                 {
                                     std::int64_t const ptsNs = av_rescale_q(filtered->pts, av_buffersink_get_time_base(sinkFilter), AVRational{1, 1000000000});
+                                    std::shared_ptr<cudaconvert::DeviceV210 const> device;
+                                    if (graphOnGpu && devicePool != nullptr && !gpuFlowsFailed_.load())
+                                    {
+                                        // GPU copies: packed on the GPU and left there.
+                                        double gpuMs = 0;
+                                        device = cudaconvert::toV210Device(filtered, outputInterlaced, devicePool, &gpuMs);
+                                        if (device == nullptr)
+                                        {
+                                            log::error("gpu_flow_convert_failed", {{"channel", config_.id}});
+                                            gpuFlowsFailed_ = true;
+                                        }
+                                        else
+                                        {
+                                            std::lock_guard const lock{shared_->mediaMu};
+                                            shared_->gpuConvertMs = shared_->gpuConvertMs == 0 ? gpuMs : shared_->gpuConvertMs * 0.95 + gpuMs * 0.05;
+                                        }
+                                    }
+                                    if (device != nullptr)
+                                    {
+                                        publishPicture(filtered, ptsNs, nullptr, nullptr, std::move(device));
+                                        av_frame_unref(filtered);
+                                        continue;
+                                    }
                                     auto packed = pool->acquire();
                                     if (graphOnGpu)
                                     {
@@ -1470,6 +1521,9 @@ void IngestPipeline::runClock()
         publish(failed);
         return;
     }
+    // The video flow's GPU copy (GPU_FLOWS): made with the first picture on the GPU, destroyed
+    // before the flow writer.
+    std::unique_ptr<GpuFlowWriter> gpu;
     FrameSynchroniser sync(static_cast<std::int64_t>(config_.syncLatencyMs) * 1000000LL, static_cast<std::int64_t>(config_.holdMs) * 1000000LL);
     auto const slate = renderSlate(config_.target.width, config_.target.height, config_.label, config_.lossMode != "black");
     auto const black = renderSlate(config_.target.width, config_.target.height, config_.label, false);
@@ -1518,6 +1572,9 @@ void IngestPipeline::runClock()
         std::string peer;
         double decodeFps = 0;
         double codecDelayMs = 0;
+        double gpuConvertMs = 0;
+        bool gpuGraph = false;
+        bool sourceKnown = false;
         std::int64_t videoHoldNs = 0;
         {
             std::lock_guard const lock{shared_->mediaMu};
@@ -1629,6 +1686,9 @@ void IngestPipeline::runClock()
             videoJumpNs = shared_->videoJumpNs;
             videoHoldNs = shared_->audio.empty() ? 0 : std::min<std::int64_t>(shared_->audio[0].aligner.holdNs, 80000000);
             codecDelayMs = shared_->codecDelayMs;
+            gpuConvertMs = shared_->gpuConvertMs;
+            gpuGraph = shared_->gpuGraph;
+            sourceKnown = shared_->sourceKnown;
             auto const now = monoNowMs();
             if (shared_->decodeWindowMs != 0 && now > shared_->decodeWindowMs)
             {
@@ -1682,7 +1742,7 @@ void IngestPipeline::runClock()
             std::lock_guard const lock{shared_->mediaMu};
             for (auto const& frame : shared_->frames)
             {
-                if (frame.index == decision.sourceIndex && (frame.bytes || frame.yuv))
+                if (frame.index == decision.sourceIndex && (frame.bytes || frame.yuv || frame.gpu))
                 {
                     chosen = frame;
                     haveChosen = true;
@@ -1703,11 +1763,71 @@ void IngestPipeline::runClock()
         int const width = config_.target.width;
         int const height = config_.target.height;
         auto const stride = v210Stride(width);
+        // GPU copies: the first picture on the GPU makes the copy's writer; from then on every
+        // grain (also the slate and CPU pictures) goes into the copy, the host grain on demand.
+        auto const device = haveChosen ? chosen.gpu : nullptr;
+        if (device != nullptr && video && gpu == nullptr && !gpuFlowsFailed_.load())
+        {
+            gpu = std::make_unique<GpuFlowWriter>(*video, config_.id, gpuFlows_.host == "always");
+        }
+        bool gpuPath = false;
+        if (gpu != nullptr && !gpu->failed())
+        {
+            gpuPath = gpu->isOpen() || (device != nullptr && gpu->open(device->context));
+        }
+        // A picture on the GPU that goes to the host grain only (no copy, or it failed).
+        std::vector<std::uint8_t> downloaded;
+        auto const fromDevice = [&]() {
+            if (device != nullptr && downloaded.empty() && cudaconvert::download(*device, downloaded))
+            {
+                picture = downloaded.data();
+                pictureSize = downloaded.size();
+            }
+        };
+        if (device != nullptr && !gpuPath)
+        {
+            fromDevice();
+        }
         for (int part = 0; video && part < (fieldGrains ? 2 : 1); ++part)
         {
             std::uint64_t const grain = fieldGrains ? index * 2 + static_cast<std::uint64_t>(part) : index;
             int const parity = !fieldGrains ? -1 : ((part == 0) == topFieldFirst ? 0 : 1);
             std::size_t const rows = static_cast<std::size_t>(parity < 0 ? height : (height + 1 - parity) / 2);
+            if (gpuPath)
+            {
+                bool const written = device != nullptr ? gpu->writeDevice(grain, *device, parity) : gpu->writeFill(grain, [&](std::uint8_t* dst, std::size_t size) {
+                    if (yuv != nullptr)
+                    {
+                        if (size >= stride * rows)
+                        {
+                            yuv420ToV210(yuv->data[0], yuv->linesize[0], yuv->data[1], yuv->data[2], yuv->linesize[1], width, height, chosen.interlaced, dst,
+                                stride, parity);
+                        }
+                    }
+                    else if (fieldGrains)
+                    {
+                        if (size >= stride * rows && pictureSize >= v210Size(width, height))
+                        {
+                            copyV210Field(picture, stride, height, parity, dst);
+                        }
+                    }
+                    else
+                    {
+                        std::memcpy(dst, picture, std::min(size, pictureSize));
+                    }
+                });
+                if (written)
+                {
+                    continue;
+                }
+                // The copy failed: this grain and the next ones go to the host flow only.
+                gpuPath = false;
+                if (gpu->failed())
+                {
+                    gpuFlowsFailed_ = true;
+                }
+                fromDevice();
+            }
             if (yuv != nullptr)
             {
                 video->writeWith(grain, [&](std::uint8_t* dst, std::size_t size) {
@@ -1810,17 +1930,25 @@ void IngestPipeline::runClock()
         }
         (void)outputs;
         ++frames;
-        if (monoNowMs() - lastJpeg > 1000 && haveChosen)
+        if (gpu != nullptr && gpu->failed())
+        {
+            gpuFlowsFailed_ = true;
+        }
+        if (monoNowMs() - lastJpeg > 1000 && haveChosen && (!chosen.gpu || !downloaded.empty() || cudaconvert::download(*chosen.gpu, downloaded)))
         {
             std::vector<std::uint8_t> packed;
-            if (chosen.yuv)
+            if (chosen.gpu)
+            {
+                packed = downloaded;
+            }
+            else if (chosen.yuv)
             {
                 AVFrame const* f = chosen.yuv.get();
                 packed.resize(v210Size(f->width, f->height));
                 yuv420ToV210(f->data[0], f->linesize[0], f->data[1], f->data[2], f->linesize[1], f->width, f->height, chosen.interlaced, packed.data(),
                     v210Stride(f->width));
             }
-            auto jpeg = encodeJpeg(chosen.yuv ? packed.data() : chosen.bytes->data(), chosen.width, chosen.height);
+            auto jpeg = encodeJpeg(chosen.yuv || chosen.gpu ? packed.data() : chosen.bytes->data(), chosen.width, chosen.height);
             std::lock_guard const lock{statusMu_};
             status_.jpeg = std::move(jpeg);
             lastJpeg = monoNowMs();
@@ -1837,6 +1965,30 @@ void IngestPipeline::runClock()
         status.sourceFormat = sourceFormat;
         status.targetFormat = config_.target.label();
         status.decoder = decoder;
+        status.hasGpuFlow = true;
+        status.gpuFlow.convertMs = gpuConvertMs;
+        if (gpu != nullptr)
+        {
+            gpu->status(status.gpuFlow);
+        }
+        else if (!gpuFlowsOn_ || gpuFlowsFailed_.load())
+        {
+            status.gpuFlow.state = gpuFlowsOn_ ? "error" : "off";
+            status.gpuFlow.reason = gpuFlowsOn_ ? "convert_failed" : gpuFlowsOff_;
+        }
+        else
+        {
+            // Until NVDEC gives a picture the copy waits; a CPU decoder (no NVDEC for this
+            // codec, or it failed to open) or an adaptation on the CPU leaves it off.
+            bool const cpuDecoder = !decoder.empty() && !decoder.ends_with("_cuvid");
+            bool const cpuGraph = !cpuDecoder && sourceKnown && !gpuGraph;
+            status.gpuFlow.state = cpuDecoder || cpuGraph ? "off" : "waiting";
+            status.gpuFlow.reason = cpuDecoder ? "cpu_decoder" : (cpuGraph ? "cpu_adaptation" : "");
+        }
+        if (status.gpuFlow.host.empty())
+        {
+            status.gpuFlow.host = gpuFlows_.host;
+        }
         status.frames = frames;
         status.repeats = repeats;
         status.drops = drops;

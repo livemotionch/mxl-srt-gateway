@@ -61,6 +61,25 @@ TEST_CASE("config environment overrides the file and defaults")
     CHECK(isUuid(loaded.config.mxlOutputDomainId));
 }
 
+TEST_CASE("GPU_FLOWS and GPU_FLOWS_HOST: defaults, values, export")
+{
+    auto const defaults = loadFromSources({}, "", {});
+    CHECK(defaults.config.gpuFlows == "auto");
+    CHECK(defaults.config.gpuFlowsHost == "on-demand");
+    CHECK(defaults.origin.at("GPU_FLOWS") == ValueOrigin::Default);
+    auto const set = loadFromSources({{"GPU_FLOWS_HOST", "always"}}, "", {{"GPU_FLOWS", "OFF"}});
+    CHECK(set.config.gpuFlows == "off");
+    CHECK(set.config.gpuFlowsHost == "always");
+    CHECK(set.origin.at("GPU_FLOWS") == ValueOrigin::Env);
+    CHECK(set.origin.at("GPU_FLOWS_HOST") == ValueOrigin::File);
+    CHECK_THROWS_AS(loadFromSources({}, "", {{"GPU_FLOWS", "on"}}), ConfigError);
+    CHECK_THROWS_AS(loadFromSources({}, "", {{"GPU_FLOWS_HOST", "never"}}), ConfigError);
+    CHECK(isRestartKey("GPU_FLOWS"));
+    CHECK(isRestartKey("GPU_FLOWS_HOST"));
+    CHECK(configToEnv(set.config).find("GPU_FLOWS=off\nGPU_FLOWS_HOST=always\n") != std::string::npos);
+    CHECK(configToJson(set, false).find("\"GPU_FLOWS_HOST\":\"always\"") != std::string::npos);
+}
+
 TEST_CASE("platform settings keep aliases and reject bad announce addresses")
 {
     auto const host = loadFromSources({}, "", {{"NMOS_HOST_ADDRESS", "10.1.2.3"}, {"SRTGW_PUBLIC_IP", "10.9.9.9"}});
@@ -1656,6 +1675,32 @@ TEST_CASE("metrics: av_delay_ms per channel and essence")
     auto const text = renderMetrics(metrics);
     CHECK(text.find("mxl_srt_gateway_av_delay_ms{channel=\"cam1\",essence=\"video\"} 40\n") != std::string::npos);
     CHECK(text.find("mxl_srt_gateway_av_delay_ms{channel=\"cam1\",essence=\"audio\"} 10\n") != std::string::npos);
+}
+
+TEST_CASE("metrics: the GPU copy of an ingest's video flow")
+{
+    ProcessMetrics metrics;
+    ChannelMetrics item;
+    item.id = "cam1";
+    item.hasGpuFlow = true;
+    item.gpuFlowActive = 1;
+    item.gpuFlowGrains = 500;
+    item.gpuFlowHostWritten = 20;
+    item.gpuFlowHostSkipped = 480;
+    item.gpuFlowSlots = 16;
+    item.gpuFlowConvertMs = 0.05;
+    metrics.channels.push_back(item);
+    ChannelMetrics egress;
+    egress.id = "out1";
+    metrics.channels.push_back(egress);
+    auto const text = renderMetrics(metrics);
+    CHECK(text.find("mxl_srt_gateway_gpu_flow_active{channel=\"cam1\"} 1\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_gpu_flow_grains_total{channel=\"cam1\"} 500\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_gpu_flow_host_grains_total{channel=\"cam1\",written=\"true\"} 20\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_gpu_flow_host_grains_total{channel=\"cam1\",written=\"false\"} 480\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_gpu_flow_slots{channel=\"cam1\"} 16\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_gpu_flow_ms{channel=\"cam1\",step=\"convert\"} 0.05\n") != std::string::npos);
+    CHECK(text.find("gpu_flow_active{channel=\"out1\"}") == std::string::npos);
 }
 
 namespace

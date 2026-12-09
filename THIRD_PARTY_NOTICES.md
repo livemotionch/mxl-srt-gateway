@@ -19,6 +19,7 @@ Other components, under their own licences:
 | MXL `ce5ac2b` | Apache-2.0 | shared-memory flows |
 | nmos-cpp `fe30384` | Apache-2.0 | IS-04 / IS-05 node |
 | Vue 3, Vite | MIT | admin UI, compiled in, no CDN |
+| mxl-gpu `v0.2.0` | MIT | GPU copies of MXL flows: `third_party/mxl-gpu/gpu.h` (its C API header), `libmxl-gpu.so` built in the image and loaded at run time |
 | doctest | MIT | `third_party/doctest` |
 | picojson | BSD-2-Clause | `third_party/picojson`, config JSON |
 
