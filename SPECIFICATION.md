@@ -534,8 +534,12 @@ Every setting has one owner and is stored only there.
 
 - `PUT /api/v1/config` takes the changed keys; `null` resets one (the key
   leaves the file). Without a config file a key that is not owned is a 400
-  with `fields: {KEY: why}`; with one, every key. A key the environment sets is
-  a 400 either way. Files are written atomically (temporary file, fsync, rename).
+  with `fields: {KEY: why}`; with one, every key. An unknown key, and a key the
+  environment sets (value or `null`), is a 400 either way. A value stored
+  before the environment set it is not used and is dropped on the next write.
+  At start a stored value this version does not take, an unreadable file, or a
+  channel state entry that does not apply falls back to the default (logged);
+  the gateway still starts. Files are written atomically (temporary file, fsync, rename).
 - `GET /api/v1/config` lists every effective value with `origin`
   (`env`, `file` for a stored one, `default`), `restart_required`, `owned`
   (the keys above) and `settings_file`.
@@ -543,9 +547,12 @@ Every setting has one owner and is stored only there.
   "settings": {stored owned settings}, "channel_state": {"<id>": {"audio_outputs"
   | "egress": {"audio_tracks"}}}}`. No channels, secrets or host values.
 - `POST /api/v1/config/import` replaces the stored owned settings (a missing
-  one is reset; one the environment sets here is skipped) and sets the audio
-  of the channels in `channel_state` (an unknown id is kept and applies when
-  that channel is created; with a config file it is skipped). Nothing else:
+  one is reset; one the environment sets here, or a value it cannot take, is
+  skipped) and replaces the channel state as a whole: each entry on its own
+  (one that does not apply is skipped), an unknown id is kept and applies when
+  that channel is created (with a config file it is skipped), and a channel
+  whose matrix is not in the import goes back, live, to its own document's
+  audio or the defaults. Nothing else:
   channel definitions, host and environment settings in the document are
   skipped and named in `warnings`. Exports of 1.5.1-lm.1 to lm.3 (all
   settings at the top level, `origin`, `channels`) import without error: owned
@@ -554,7 +561,7 @@ Every setting has one owner and is stored only there.
   export imports as a no-op; `restart_required` only when `DECODER` or
   `ENCODER` changed.
 - A channel created with an id that has stored audio gets it; a channel
-  document that sets audio itself (`audio_outputs`, `audio_preset`,
+  document (a `PUT`, or `SRTGW_CHANNELS_JSON` at start) that sets audio itself (`audio_outputs`, `audio_preset`,
   `egress.audio_tracks`, `egress.audio_preset`) replaces it; `DELETE` drops it.
 - `SRTGW_CONFIG_FILE` (standalone) replaces both files: it holds the set
   settings, the channels (with passphrases) and `channel_state`, written on

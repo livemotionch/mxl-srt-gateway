@@ -128,16 +128,25 @@ orchestrator), and the A/V delays to whoever sets them through `/api/v1/av`.
   `PUT /api/v1/config` takes only the owned settings, writes them to
   `STATE_DIR/settings.json` (atomically: a temporary file, fsync, rename) and
   answers 400 with `fields` for any other key (it would not survive a
-  restart). A `null` resets a setting: it leaves the file. A setting the
-  environment sets is refused (`fields` says so); it shows as `origin: env`,
-  wins at start and is never written. At start `settings.json` is read under
-  the environment; other keys in it are ignored and logged
-  (`settings_file_key_ignored`). The file has no channels.
+  restart) and for an unknown one (`FOO`, `decoder` in lower case); nothing
+  of a refused `PUT` applies. A `null` resets a setting: it leaves the file.
+  A setting the environment sets is refused, with a value or `null`
+  (`fields` says so); it shows as `origin: env`, wins at start and is never
+  written: a value stored before the environment set it is not used, and it
+  is dropped from the file the next time the file is written (the next `PUT`
+  or import). At start `settings.json` is read under the environment; other
+  keys in it are ignored (`settings_file_key_ignored`), a value this version
+  does not take falls back to the default (`settings_file_value_ignored`, e.g.
+  after a rollback), and an unreadable file means the defaults
+  (`settings_file_unreadable`): the gateway starts either way. The file has
+  no channels.
   `channel-state.json` keeps each channel's matrix by channel id; a channel
   created with that id gets it back (the stack's channels after a restart),
   a channel document that sets the audio itself (`audio_outputs`,
-  `audio_preset`, `egress.audio_tracks`, `egress.audio_preset`) replaces it,
-  and `DELETE` removes it. A state volume that cannot be written logs
+  `audio_preset`, `egress.audio_tracks`, `egress.audio_preset`), on a `PUT`
+  or in `SRTGW_CHANNELS_JSON` at start, replaces it, and `DELETE` removes it.
+  An entry that does not apply is skipped and dropped
+  (`channel_state_entry_ignored`). A state volume that cannot be written logs
   `channel_state_not_saved` (the matrix still applies).
 - **With `SRTGW_CONFIG_FILE`** (standalone): that file holds every setting
   that was set, the channels with their passphrases and `channel_state`, as
@@ -160,10 +169,14 @@ environment's). No channels, no secrets (`?secrets=1` is ignored), no host
 values. `?format=env` gives the stored owned settings as `KEY=value` lines.
 
 `POST /api/v1/config/import` applies that document: it replaces the stored
-owned settings (one that is missing is reset) and sets the audio of the
-channels `channel_state` names (only `audio_outputs` and
-`egress.audio_tracks`; for an id with no channel yet it is kept and applies
-when the channel is created; with a config file it is skipped). It never
+owned settings (one that is missing is reset; a value it cannot take is
+skipped with a warning and the current one stays) and replaces the channel
+state as a whole: the channels `channel_state` names get that audio (only
+`audio_outputs` and `egress.audio_tracks`; for an id with no channel yet it
+is kept and applies when the channel is created; with a config file it is
+skipped), each entry on its own (one that does not apply is skipped with a
+warning), and a channel whose matrix is not in it goes back, live, to the
+audio of its own document or the defaults. It never
 changes the channel list, a passphrase or a host setting. Importing the
 gateway's own export is a no-op, and `restart_required` is set only when
 `DECODER` or `ENCODER` changed (`LOG_LEVEL` and the matrices apply at once).
@@ -173,7 +186,7 @@ the top, `origin`, `channels`) imports without error: of the owned settings
 only those the exporting gateway had stored (`origin: file`) and that are not
 the default are taken (lm.3 marked everything an import carried as `file`); its
 channels, its host and environment settings are skipped with a warning.
-`KEY=value` lines work the same way.
+Such an export, and `KEY=value` lines, leave the channel state as it is.
 
 `/readyz` is 200 only when channels are up and, if `NMOS_REGISTRY_ADDRESS` is
 set, the Query API lists this node. `/livez` is 200 while the process is up.

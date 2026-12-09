@@ -2161,7 +2161,10 @@ TEST_CASE("import: an lm.3 full export applies only the owned settings, leaves t
     CHECK(store.config().encoder == "cpu");
     CHECK(store.config().webPort == 18112);
     CHECK_THROWS_AS(store.importJson("[1,2]"), ConfigError);
-    CHECK_THROWS_AS(store.importJson("{\"settings\":{\"DECODER\":\"gpu\"}}"), ConfigError);
+    // A value this version does not take is skipped with a warning; the current value stays.
+    auto const skipped = store.importJson("{\"settings\":{\"DECODER\":\"gpu\",\"ENCODER\":\"cpu\"}}");
+    CHECK(hasWarning(skipped, "not imported, DECODER"));
+    CHECK(store.config().decoder == "auto");
     CHECK(store.config().encoder == "cpu");
     CHECK(channelsOf(store) == before);
     std::filesystem::remove_all(dir);
@@ -2232,5 +2235,186 @@ TEST_CASE("SRTGW_CONFIG_FILE: one file with every setting, the channels and thei
     auto const exported = parsed(exportJson(store.snapshot()));
     CHECK(json::fieldValue(exported, "settings").serialize() == "{\"DECODER\":\"cpu\"}");
     CHECK(exportJson(store.snapshot()).find("NMOS_REGISTRY") == std::string::npos);
+    std::filesystem::remove_all(dir);
+}
+
+// ---- 1.5.1-lm.4 review: bad stored values, the channel state as a whole, PUT refusals, save before commit ----
+
+TEST_CASE("settings.json: a bad value or an unreadable file falls back to the defaults, the gateway still starts")
+{
+    std::string why;
+    std::string value;
+    CHECK(ownedValueError("DECODER", picojson::value(std::string("CPU")), &value).empty());
+    CHECK(value == "CPU");
+    CHECK_FALSE(ownedValueError("DECODER", picojson::value(std::string("vaapi")), &value).empty());
+    CHECK_FALSE(ownedValueError("LOG_LEVEL", picojson::value(3.0), &value).empty());
+    CHECK_FALSE(ownedValueError("WEB_PORT", picojson::value(std::string("8120")), &value).empty());
+
+    auto const dir = freshStateDir("bad-settings");
+    // A rollback after a newer version stored a value this one does not know, and hand edits.
+    std::ofstream(dir / "settings.json") << "{\"DECODER\":\"vaapi\",\"ENCODER\":\"cpu\",\"LOG_LEVEL\":3}";
+    LoadedConfig loaded;
+    CHECK_NOTHROW(loaded = loadConfig(stackEnv(dir)));
+    CHECK(loaded.config.decoder == "auto");
+    CHECK(loaded.origin.at("DECODER") == ValueOrigin::Default);
+    CHECK(loaded.config.encoder == "cpu");
+    CHECK(loaded.config.logLevel == "info");
+    std::ofstream(dir / "settings.json") << "{\"DECODER\":{\"a\":1}}";
+    CHECK_NOTHROW(loaded = loadConfig(stackEnv(dir)));
+    CHECK(loaded.config.decoder == "auto");
+    // Not JSON at all: the defaults, and the next PUT writes the file again.
+    std::ofstream(dir / "settings.json") << "{not json";
+    CHECK_NOTHROW(loaded = loadConfig(stackEnv(dir)));
+    ConfigStore store(std::move(loaded));
+    CHECK(store.config().decoder == "auto");
+    store.putSettings(parsed("{\"DECODER\":\"cpu\"}"));
+    CHECK(parsed(fileText(dir / "settings.json")).serialize() == "{\"DECODER\":\"cpu\"}");
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("channel-state.json: a bad entry or an unreadable file is skipped, the other entries apply")
+{
+    auto const dir = freshStateDir("bad-state");
+    std::ofstream(dir / "channel-state.json")
+        << "{\"version\":1,\"channel_state\":{"
+           "\"srt-1\":{\"audio_outputs\":[{\"channels\":200,\"preset\":\"sequential\"}]},"
+           "\"out-1\":{\"egress\":{\"audio_tracks\":[{\"codec\":\"aac\",\"layout\":\"stereo\",\"channels\":[3,4]}]}},"
+           "\"ghost\":{\"label\":\"no audio\"},\"later\":{\"audio_outputs\":[{\"channels\":2,\"preset\":\"sequential\"}]},\"odd\":7}}";
+    LoadedConfig loaded;
+    CHECK_NOTHROW(loaded = loadConfig(stackEnv(dir)));
+    CHECK(loaded.config.channels.at(0).audioOutputs.at(0).channels == 16);
+    CHECK(loaded.config.channels.at(1).egress.audioTracks.at(0).channels == std::vector<int>{3, 4});
+    CHECK(loaded.channelState.count("srt-1") == 0);
+    CHECK(loaded.channelState.count("ghost") == 0);
+    CHECK(loaded.channelState.count("odd") == 0);
+    CHECK(loaded.channelState.count("out-1") == 1);
+    // An entry for a channel that is not there yet waits for it.
+    CHECK(loaded.channelState.count("later") == 1);
+    std::ofstream(dir / "channel-state.json") << "[broken";
+    CHECK_NOTHROW(loaded = loadConfig(stackEnv(dir)));
+    CHECK(loaded.channelState.empty());
+    CHECK(loaded.config.channels.size() == 2);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("start: a seeded document that sets the audio itself wins over the stored matrix")
+{
+    auto const dir = freshStateDir("seed-audio");
+    {
+        ConfigStore store(loadConfig(stackEnv(dir)));
+        store.setChannelAudio(kMatrix);
+    }
+    // The orchestrator now seeds srt-1 with an audio preset of its own (as a PUT with it would).
+    auto seeded = std::string(kSeedChannels);
+    seeded.replace(seeded.find("\"label\":\"srt-1\","), std::string("\"label\":\"srt-1\",").size(), "\"label\":\"srt-1\",\"audio_preset\":\"sequential\",");
+    auto const loaded = loadConfig(stackEnv(dir, {{"SRTGW_CHANNELS_JSON", seeded}}));
+    CHECK(loaded.config.channels.at(0).audioOutputs.at(0).channels == 16);
+    CHECK(loaded.channelState.count("srt-1") == 0);
+    // Without audio in the document the stored matrix applies, as before.
+    CHECK(loadConfig(stackEnv(dir)).config.channels.at(0).audioOutputs.at(0).channels == 2);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("import: the channel state is replaced as a whole; a dropped matrix goes back to the channel's own audio, live")
+{
+    auto const dir = freshStateDir("state-replace");
+    ConfigStore store(loadConfig(stackEnv(dir)));
+    // A channel whose own document sets 4 channels, then a matrix on it and on srt-1.
+    store.upsertChannel("{\"id\":\"doc-1\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\",\"local_port\":9005},"
+                        "\"audio_outputs\":[{\"channels\":4,\"preset\":\"sequential\"}]}");
+    store.setChannelAudio(kMatrix);
+    store.setChannelAudio("{\"id\":\"doc-1\",\"audio_outputs\":[{\"channels\":2,\"preset\":\"sequential\"}]}");
+    // Production A also had a matrix for a channel that is not here: it waits.
+    auto productionA = parsed(exportJson(store.snapshot()));
+    productionA.get<picojson::object>()["channel_state"].get<picojson::object>()["gone"] = parsed("{\"audio_outputs\":[{\"channels\":2,\"preset\":\"sequential\"}]}");
+    store.importJson(productionA.serialize());
+    REQUIRE(store.snapshot().channelState.size() == 3);
+    // Production B has no matrix at all.
+    auto const warnings = store.importJson("{\"format\":\"mxl-srt-gateway\",\"version\":2,\"settings\":{},\"channel_state\":{}}");
+    CHECK(warnings.empty());
+    auto const config = store.config();
+    CHECK(config.channels.at(0).audioOutputs.at(0).channels == 16);
+    CHECK(config.channels.at(2).id == "doc-1");
+    CHECK(config.channels.at(2).audioOutputs.at(0).channels == 4);
+    CHECK(store.snapshot().channelState.empty());
+    CHECK(parsed(fileText(dir / "channel-state.json")).serialize() == "{\"channel_state\":{},\"version\":1}");
+    CHECK_FALSE(store.snapshot().restartRequired);
+    // An lm.3 export or KEY=value lines have no channel state: they leave it as it is.
+    store.setChannelAudio(kMatrix);
+    store.importJson("{\"DECODER\":\"auto\",\"channels\":[]}");
+    store.importEnv("LOG_LEVEL=info\n");
+    CHECK(store.snapshot().channelState.count("srt-1") == 1);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("import: one bad channel_state entry is skipped and dropped, the rest of the import applies")
+{
+    auto const dir = freshStateDir("state-bad-entry");
+    ConfigStore store(loadConfig(stackEnv(dir)));
+    store.setChannelAudio(kMatrix);
+    std::vector<std::string> warnings;
+    CHECK_NOTHROW(warnings = store.importJson(
+                      "{\"version\":2,\"settings\":{\"DECODER\":\"cpu\"},\"channel_state\":{"
+                      "\"srt-1\":{\"audio_outputs\":[{\"channels\":200,\"preset\":\"sequential\"}]},"
+                      "\"out-1\":{\"egress\":{\"audio_tracks\":[{\"codec\":\"aac\",\"layout\":\"stereo\",\"channels\":[5,6]}]}},"
+                      "\"x\":{\"label\":\"nothing\"},\"y\":\"not an object\"}}"));
+    CHECK(hasWarning(warnings, "channel_state srt-1: not applied"));
+    CHECK(hasWarning(warnings, "channel_state x: no audio"));
+    CHECK(hasWarning(warnings, "channel_state y: not an object"));
+    auto const snapshot = store.snapshot();
+    CHECK(snapshot.config.decoder == "cpu");
+    CHECK(snapshot.config.channels.at(1).egress.audioTracks.at(0).channels == std::vector<int>{5, 6});
+    // srt-1's entry is dropped: back to its own audio, not the earlier matrix.
+    CHECK(snapshot.config.channels.at(0).audioOutputs.at(0).channels == 16);
+    CHECK(snapshot.channelState.count("srt-1") == 0);
+    CHECK(snapshot.channelState.count("x") == 0);
+    CHECK(snapshot.channelState.count("out-1") == 1);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("PUT /config: unknown keys and a null for an environment key are refused, field by field")
+{
+    auto const dir = freshStateDir("put-refused");
+    ConfigStore store(loadConfig(stackEnv(dir, {{"ENCODER", "cpu"}})));
+    try
+    {
+        store.putSettings(parsed("{\"FOO\":\"1\",\"decoder\":\"cpu\",\"ENCODER\":null,\"LOG_LEVEL\":\"debug\"}"));
+        FAIL("expected a SettingsError");
+    }
+    catch (SettingsError const& ex)
+    {
+        CHECK(ex.fields.size() == 3);
+        auto const body = parsed(settingsErrorJson(ex));
+        CHECK(json::fieldString(body, "error").find("not changed") == 0);
+        auto const fields = json::fieldValue(body, "fields");
+        CHECK(json::fieldString(fields, "FOO").find("unknown setting") == 0);
+        CHECK(json::fieldString(fields, "decoder").find("unknown setting") == 0);
+        CHECK(json::fieldString(fields, "ENCODER").find("set by the environment") == 0);
+    }
+    // Nothing of a refused PUT applies.
+    CHECK(store.config().logLevel == "info");
+    CHECK(store.config().encoder == "cpu");
+    CHECK_FALSE(std::filesystem::exists(dir / "settings.json"));
+    CHECK_THROWS_AS(store.putSettings(parsed("[1]")), ConfigError);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("SRTGW_CONFIG_FILE: a change that cannot be written is refused and not applied")
+{
+    auto const dir = freshStateDir("config-file-fail");
+    auto const path = dir / "gateway.json";
+    std::ofstream(path) << "{\"channels\":" << kSeedChannels << "}";
+    ConfigStore store(loadConfig({{"SRTGW_CONFIG_FILE", path.string()}, {"NMOS_HOST_ADDRESS", "10.1.2.3"}}));
+    auto const before = channelsOf(store);
+    // The file's place is taken by a directory with something in it: the rename fails (also as root).
+    std::filesystem::remove(path);
+    std::filesystem::create_directories(path / "blocker");
+    CHECK_THROWS_AS(store.setChannelAudio(kMatrix), ConfigError);
+    CHECK_THROWS_AS(store.upsertChannel("{\"id\":\"srt-1\",\"label\":\"renamed\"}"), ConfigError);
+    CHECK_THROWS_AS(store.removeChannel("out-1"), ConfigError);
+    CHECK_THROWS_AS(store.putSettings(parsed("{\"DECODER\":\"cpu\"}")), ConfigError);
+    CHECK(channelsOf(store) == before);
+    CHECK(store.snapshot().channelState.empty());
+    CHECK(store.config().decoder == "auto");
     std::filesystem::remove_all(dir);
 }

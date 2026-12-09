@@ -47,11 +47,14 @@ public:
 
 private:
     LoadedConfig reloadUnlocked(std::map<std::string, std::string> const& values, std::set<std::string> const& reset) const;
+    // `replaceState`: the import is a channel_state as a whole (an export of 1.5.1-lm.4 or later).
     std::vector<std::string> importSettingsUnlocked(std::map<std::string, std::string> const& given, std::vector<std::string> warnings,
-        std::map<std::string, std::string> const& channelState);
+        std::map<std::string, std::string> const& channelState, bool replaceState);
     ChannelConfig upsertUnlocked(std::string const& jsonText, bool storeAudio);
     void saveSettingsUnlocked(LoadedConfig const& loaded) const;
-    void saveChannelStateUnlocked() const;
+    // Writes `next`'s channel state (with a config file: the whole file, and a failure throws), before
+    // `next` is committed, so a refused write changes nothing.
+    void saveChannelStateUnlocked(LoadedConfig const& next) const;
 
     mutable std::mutex mutex_;
     LoadedConfig loaded_;
