@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1-lm.4
+
+### Features
+
+- **GPU copies of the ingest video (`GPU_FLOWS`, default `auto`).** With NVDEC an ingest is a GPU-only source: the decoded picture is converted to v210 on the GPU (the existing kernels, the same bytes) and written into its video flow's GPU copy ([mxl-gpu](https://github.com/livemotionch/mxl-gpu) 0.2, as the copy's native writer), without a download. The host (RAM) grains follow `GPU_FLOWS_HOST`: `on-demand` (default) downloads a grain only while a core MXL reader reads the flow or a GPU reader that fell back asks for it, and commits the others `MXL_GRAIN_FLAG_INVALID` (a reader that starts gets one invalid grain); `always` writes every grain. The copy has 16 slots from the start and grows when a reader asks for more. `GPU_FLOWS=off`, CPU decoding, or no libmxl-gpu/CUDA: as 1.5.1-lm.3. On lm-ob1-io1 one 1080p50 H.264 ingest takes 8.8 % of a core instead of 17.4 % and no longer downloads 276 MB/s (2160p50: 16.2 % instead of 36.4 %, 1.1 GB/s); with a GPU reader the agent's upload of the same amount goes away too (README, "GPU copies").
+- Channel status `gpu_flow` (state, reason, slots, generation, grains, host grains written and skipped, convert/copy/host times), metrics `gpu_flow_active`, `gpu_flow_grains_total`, `gpu_flow_host_grains_total{written}`, `gpu_flow_slots`, `gpu_flow_grows_total`, `gpu_flow_ms{step}`, logs `gpu_flow_filling`, `gpu_flow_host`, `gpu_flow_grown`, `gpu_flow_failed`; the Channels tab shows the copy, the Settings tab the two settings.
+- The image builds libmxl-gpu `v0.2.0` and carries `libmxl-gpu.so`; the gateway loads it at run time (builds without it keep `GPU_FLOWS` off). `mxl-srt-grain-hash` (in the image) prints a hash per grain, to compare two flows of the same source.
+
 ## 1.5.1-lm.3
 
 ### Fixes

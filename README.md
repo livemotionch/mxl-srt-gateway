@@ -95,6 +95,8 @@ the secret; they are never logged and are omitted from the API unless
 | `STATE_DIR` | `/config` | writable state directory |
 | `SHUTDOWN_TIMEOUT_S` | `10` | bound on SIGTERM work |
 | `DECODER` / `ENCODER` | `auto` | `auto`, `nvdec`/`nvenc`, or `cpu` |
+| `GPU_FLOWS` | `auto` | `auto`: with NVDEC an ingest's video goes straight into its flow's GPU copy (below); `off`: as 1.5.1-lm.3 |
+| `GPU_FLOWS_HOST` | `on-demand` | with GPU copies, the host (RAM) grains: `on-demand` only while a reader wants them, `always` every grain |
 | `NMOS_SEED` | `HOST_ID-srtgw` | UUIDv5 seed for the node, device, flows, senders, receivers and domain id |
 | `NMOS_LABEL` | node label is `HOST_ID`, device label is `MXL SRT Gateway` | node label and device label |
 | `NMOS_TAGS` | empty | JSON object of tag name to array of strings, copied onto the node and device |
@@ -117,7 +119,8 @@ state, SRT statistics, frames, frame sync, audio, decode and encode rates,
 `av_resyncs_total` and `av_resync_jump_ms` (label `essence`: `video`, `audio`),
 `egress_repeated_frames_total`, `egress_slate_frames_total`,
 `egress_audio_silent_grains_total`, `srt_connect_failures_total` (failed connect
-attempts of a caller or rendezvous channel's main link); per process `process_resident_bytes`. It has no GPU gauges (1.4.2): the node's
+attempts of a caller or rendezvous channel's main link), the `gpu_flow_*` series of
+an ingest's GPU copy (below); per process `process_resident_bytes`. It has no GPU gauges (1.4.2): the node's
 DCGM exporter has GPU memory and NVENC/NVDEC load. Whether a channel's video
 runs on NVDEC or NVENC is its status's `video_codec_hw` (`nvdec`, `nvenc`,
 `none`) and the `codec_opened` log line of each decoder or encoder open, with
@@ -170,6 +173,65 @@ codecs. To use the GPU, run it with the NVIDIA Container Toolkit
 `libcuda`, `libnvidia-encode` and `libnvcuvid`. `auto` tries NVDEC, the CUDA
 filters on those frames, and NVENC, and falls back per stream when the device
 or the graph cannot be opened.
+
+### GPU copies (`GPU_FLOWS`, Livemotion)
+
+With `GPU_FLOWS=auto` (the default) and NVDEC, an ingest's video is a GPU-only
+source: its pictures go into the video flow's GPU copy
+([mxl-gpu](https://github.com/livemotionch/mxl-gpu) 0.2, `libmxl-gpu.so` in the
+image, loaded at run time) and reach RAM only on demand. Core MXL readers still
+see an ordinary flow; nothing changes for NMOS.
+
+- The decoded NV12/P010 surface is converted to v210 by the same CUDA kernels as
+  before (`nv12ToV210`, `p010ToV210`, the colour handling of the CPU path), into a
+  buffer that stays on the GPU. For each grain the writer copies the picture the
+  frame synchroniser picked into the copy's slot (device to device; one field's
+  rows for an interlaced flow), waits for the GPU and publishes it. It is the copy's
+  native writer (`MXL_GPU_WRITER_NATIVE`): an `mxl-gpu-agent` stops uploading it.
+  The slate and pictures decoded on the CPU are uploaded into the copy.
+- Host grains, `GPU_FLOWS_HOST=on-demand`: downloaded from the slot only while a
+  core MXL reader reads the flow (it read within the last 200 ms) or a GPU reader
+  that fell back to RAM asks for them (`mxlGpuReaderWantHost`). Otherwise the grain
+  is committed `MXL_GRAIN_FLAG_INVALID` (its index and time count, no pixels). A
+  reader that starts reading from RAM gets one invalid grain, then valid ones.
+  `always` downloads every grain (the copy and RAM hold the same bytes).
+- The ring has 16 slots from the start (a recorder asks for 15, and growing a
+  running ring costs its readers about 4 grains) and grows when a reader asks for
+  more (`{"slots": N}`, up to 64: a new generation, readers import it again).
+- Until NVDEC gives its first picture (connecting, a CPU decoder for the stream)
+  the gateway writes its host flow as before, and an agent may fill the copy. If the
+  copy fails (a CUDA error), the channel goes on with the host flow alone, as with
+  `GPU_FLOWS=off`, and logs `gpu_flow_failed`.
+- `GPU_FLOWS=off`, `DECODER=cpu` (or the channel's), a stream NVDEC cannot decode,
+  a build or image without libmxl-gpu, or a host without CUDA: as 1.5.1-lm.3.
+
+The channel status has `gpu_flow`: `state` (`off`, `waiting`, `active`, `error`),
+`reason` (`gpu_flows_off`, `cpu_decoder`, `cpu_adaptation`, `no_libmxl_gpu`, `no_cuda`,
+`filler_busy`, …), `host`, `host_written_now`, `gpu` (CUDA ordinal), `slots`,
+`generation`, `grains` (published in the copy), `host_written`, `host_skipped`,
+`grows`, and smoothed times in ms: `convert_ms` (the kernel), `copy_ms` (the
+picture into the slot) and `host_ms` (the slot into a host grain). `/metrics`
+has `gpu_flow_active`, `gpu_flow_grains_total`,
+`gpu_flow_host_grains_total{written="true"|"false"}`, `gpu_flow_slots`,
+`gpu_flow_grows_total` and `gpu_flow_ms{step="convert"|"copy"|"host"}`. Logs:
+`gpu_flow_filling` (gpu, slots, generation), `gpu_flow_host` (written true or
+false, on each change), `gpu_flow_grown`, `gpu_flow_failed`,
+`gpu_flow_unavailable`. The Channels tab shows the copy under the decoder.
+
+Measured on lm-ob1-io1 (RTX 4000 Ada on PCIe 4.0 x8), one H.264 ingest, `off`
+against `auto` with `on-demand` and no RAM reader (CPU of the gateway container,
+`docker stats`; PCIe from `nvidia-smi dmon`, other tenants on the GPU included):
+
+| | 1080p50 `off` | 1080p50 `auto` | 2160p50 `off` | 2160p50 `auto` |
+| --- | --- | --- | --- | --- |
+| gateway CPU (one core = 100 %) | 17.4 % | 8.8 % | 36.4 % | 16.2 % |
+| GPU → host | 415 MB/s | 15 MB/s | 925 MB/s | 2 MB/s |
+| with a GPU reader: gateway + agent CPU | 21.1 % + 1.4 % | 6.7 % | 34.0 % + 1.7 % | 13.6 % |
+| with a GPU reader: host → GPU (the agent's upload) | 299 MB/s | 4 MB/s | 1.1 GB/s (computed: that sample had another tenant's traffic) | 10 MB/s |
+| kernel / copy into the slot | | 0.06 / 0.14 ms | | 0.17 / 0.25 ms |
+
+A 1080p50 v210 stream is 276 MB/s, 2160p50 1.1 GB/s: `off` downloads it in the
+gateway and an agent uploads it again for GPU readers; `auto` keeps it on the GPU.
 
 On the CPU (no GPU, or `ENCODER=cpu`), egress encodes with libx264 at the
 channel's `egress.preset` (default `veryfast`) and `egress.tune` (default

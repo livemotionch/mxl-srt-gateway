@@ -188,6 +188,14 @@ runtime (only that channel reconnects). Rendezvous mode is optional.
   SMPTE 302M (PCM), Opus.
 - Decoder selection `DECODER=auto|nvdec|cpu`; per channel the chosen decoder is
   shown in status and metrics.
+- GPU copies (Livemotion, `GPU_FLOWS=auto|off`, `GPU_FLOWS_HOST=on-demand|always`):
+  with NVDEC the v210 picture of each grain is written into the video flow's GPU
+  copy (mxl-gpu 0.2, native writer, 16 slots, more when a reader asks) and the host
+  grain only while a reader wants it (core MXL `lastReadTime` within 200 ms, or a
+  GPU reader that fell back), else it is committed `MXL_GRAIN_FLAG_INVALID`. The
+  bytes are those of the NVDEC path without GPU copies. Without NVDEC, libmxl-gpu
+  or CUDA, or with `off`, the ingest writes its host flow as before (README, "GPU
+  copies").
 
 ### 5.3 Target format and adaptation
 
@@ -491,6 +499,8 @@ the writer finding it and locking it would delete it under the writer.
 | `STATE_DIR` | `/config` | config persistence and IS-05 `routes.json` |
 | `SHUTDOWN_TIMEOUT_S` | `10` | SIGTERM budget. Exit code is 143. All channels are asked to stop at once and end in parallel (no blocking wait: backoffs and SRT connects wake within 20 ms), well within it (`tests/integration/stop.sh`: under 1 s with 3 egress and 3 ingest channels) |
 | `DECODER` / `ENCODER` | `auto` | `auto`, `nvdec`/`nvenc`, `cpu` |
+| `GPU_FLOWS` | `auto` | `auto`: an NVDEC ingest writes its video into the flow's GPU copy (§5.2); `off`: host flow only |
+| `GPU_FLOWS_HOST` | `on-demand` | host grains of a GPU copy: `on-demand` or `always` |
 | `SRT_PORT_RANGE` | `9000-9099` | allowed listener ports |
 | `NMOS_REGISTRY_ADDRESS` / `NMOS_REGISTRY_PORT` | empty / 3210 | Registration API |
 | `NMOS_QUERY_ADDRESS` / `NMOS_QUERY_PORT` | registry address / registry port + 1 | Query API. `/readyz` requires the node to be listed there when a registry is set |
@@ -526,7 +536,11 @@ readers opened again because their flow was re-created or its head stalled,
 (label `essence`: the applied A/V delays of an ingest, §5.4),
 `egress_repeated_frames_total`, `egress_slate_frames_total` and
 `egress_audio_silent_grains_total` (§6.1), `srt_connect_failures_total` (failed
-connect attempts of a caller or rendezvous main link), plus process. No GPU gauges (removed in 1.4.2): each read ran `nvidia-smi`,
+connect attempts of a caller or rendezvous main link), the GPU copy of an
+ingest's video flow (§5.2): `gpu_flow_active`, `gpu_flow_grains_total`,
+`gpu_flow_host_grains_total` (label `written` `true` or `false`),
+`gpu_flow_slots`, `gpu_flow_grows_total`, `gpu_flow_ms` (label `step`
+`convert`, `copy`, `host`), plus process. No GPU gauges (removed in 1.4.2): each read ran `nvidia-smi`,
 which adds load on the GPU's management processor (GSP); the node's DCGM
 exporter has GPU memory, NVENC/NVDEC utilisation, temperature and clocks.
 Each open of a video decoder or encoder logs `codec_opened` with `channel`,

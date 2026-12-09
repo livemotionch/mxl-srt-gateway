@@ -12,6 +12,7 @@ places the code does not follow a library's marketing name literally.
 | libsrt | `v1.5.4`, `ENABLE_ENCRYPTION=ON`, `USE_ENCLIB=openssl` |
 | FFmpeg | `n7.1.5` |
 | nv-codec-headers | `n12.2.72.0` |
+| mxl-gpu | `v0.2.0` on `livemotionch/mxl-gpu` (`libmxl-gpu.so`, loaded at run time; `third_party/mxl-gpu/gpu.h` is its header) |
 
 FFmpeg configure line used by `docker/Dockerfile`:
 
@@ -357,6 +358,44 @@ both.
     grain after its tick). Counters `egress_repeated_frames_total`,
     `egress_slate_frames_total`, `egress_audio_silent_grains_total`. Tests: a
     unit case and `tests/integration/egress_gaps.sh`.
+19. **GPU copies (1.5.1-lm.4, Livemotion).** The goal was the kernel writing
+    straight into the GPU copy's slot. The ingest converts in the decode thread
+    and the clock thread picks, per grain, a frame from the queue (repeat, drop,
+    the A/V delay's older frame, the slate), so the kernel writes into a pooled
+    device buffer (`cudaconvert::toV210Device`, zeroed once so the row padding is
+    zero, the decoder's stream synchronised before the frame is queued) and the
+    clock thread copies it into the slot (`cuMemcpyDtoDAsync`, a 2D copy of one
+    parity for a field grain) on its own stream, synchronises and commits
+    (`GpuFlowWriter`, `src/media/gpu_flow.cpp`). The copy costs 0.14 ms (1080p)
+    and 0.25 ms (2160p) of the GPU's memory bandwidth, no PCIe. Everything runs
+    in the device's primary context, which the decoder (`primary_ctx`) and
+    `mxlGpuCudaAllocate` share. libmxl-gpu is `dlopen`ed (`libmxl-gpu.so.0`), not
+    linked: images and builds without it start with `gpu_flow.reason`
+    `no_libmxl_gpu`. The writer is made with the first picture on the GPU, so the
+    device is the decoder's; before that the host flow is written as before and an
+    agent may fill the copy. `mxlGpuCreateWriter` waits at most 200 ms for an agent
+    to let go (it runs on the clock thread) and is tried again a second later
+    (`filler_busy`). The host window of `mxlGpuHostWanted` is 200 ms (a reader at
+    25 Hz of a 50 Hz flow still counts). The ring starts at 16 slots and is checked
+    every 500 ms against what readers ask for (`mxlGpuWriterWantedSlots`). A
+    failure (CUDA, commit) releases the copy for the rest of the pipeline's life
+    and the decode thread downloads again (`gpuFlowsFailed_`). The preview JPEG
+    downloads the picture once a second.
+    Tests on lm-ob1-io1 (RTX 4000 Ada, driver 620.70) with H.264, HEVC and HEVC
+    Main10 1080p50, H.264 2160p50 and 1080i50 over SRT: `mxl-gpu-test gpu-reader
+    --verify host` with `GPU_FLOWS_HOST=always` saw every grain of the copy equal
+    to the host grain (`host_same` 50/s, `host_diff` 0, also field grains); two
+    and three gateways fed the same packets (`tee`, `sync_latency_ms` 400) gave
+    the same 1000 distinct pictures, byte for byte, with `GPU_FLOWS=auto` and
+    `off` (H.264, HEVC, HEVC Main10, 1080i), and for 8-bit also with
+    `DECODER=cpu` (`mxl-srt-grain-hash`); HEVC Main10 and 1080i decoded on the
+    CPU differ from NVDEC as before (FFmpeg's 10-bit graph, not the kernel). With
+    `on-demand` and no RAM reader every host grain was skipped; a core reader
+    that starts got 1 invalid grain, then valid ones (5 of 5 runs), and writing
+    stopped 200 ms after it left. A reader asking for 15 slots read the first
+    generation (16 slots); one asking for 24 made the copy grow (160 ms, 1 grain
+    missed, generation 2). After a restart of the gateway a GPU reader read the
+    host grains (fallback) and imported the new generation with the first picture.
 
 ## MXL calls that matter
 
@@ -398,8 +437,9 @@ NMOS transport in v1.
 `./build/unit-tests` covers the decision table, synchroniser, cadence, matrix,
 config precedence, access control, v210 stride, audio slices that wrap the
 ring, the egress audio sample formats, the PTS mapping (window minimum,
-drift, steps), the audio gap fill, metrics text (no GPU gauges), `video_codec_hw`, the widget routes (list, CORS, CSP, 400/404/405) and
-`WIDGET_FRAME_ANCESTORS`.
+drift, steps), the audio gap fill, metrics text (no GPU gauges), `video_codec_hw`, the widget routes (list, CORS, CSP, 400/404/405),
+`WIDGET_FRAME_ANCESTORS`, `GPU_FLOWS` / `GPU_FLOWS_HOST` and the `gpu_flow_*` metrics.
+The GPU copies need a GPU and are tested by hand (deviation 19).
 
 `tests/integration/ci.sh` pushes FFmpeg SRT into an ingest listener, checks
 format, frame count and `video_codec_hw`, pulls the egress listener and checks
