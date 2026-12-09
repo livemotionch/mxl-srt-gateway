@@ -116,7 +116,8 @@ config file the gateway does not store channels or passphrases at all.
 ### Settings, export and import
 
 Each setting has one owner. The gateway owns and stores **`DECODER`,
-`ENCODER` and `LOG_LEVEL`**, its own choices that do not depend on the host,
+`ENCODER`, `GPU_FLOWS`, `GPU_FLOWS_HOST` and `LOG_LEVEL`**, its own choices
+that do not depend on the host,
 plus the **audio matrices** set on the Audio tab (`PUT /channels/:id/matrix`).
 Everything else in the table describes the host or the deployment (addresses,
 ports, the NMOS identity, the MXL domain, `STATE_DIR`, shutdown and history)
@@ -152,7 +153,7 @@ orchestrator), and the A/V delays to whoever sets them through `/api/v1/av`.
   `channel_state_not_saved` (the matrix still applies).
 - **With `SRTGW_CONFIG_FILE`** (standalone): that file holds every setting
   that was set, the channels with their passphrases and `channel_state`, as
-  before 1.5.1-lm.4. `PUT /api/v1/config` takes every setting (not one the
+  before 1.5.1-lm.5. `PUT /api/v1/config` takes every setting (not one the
   environment sets). `STATE_DIR/settings.json` is not used. Back up that
   file to keep the channels: the export no longer carries them.
 
@@ -183,12 +184,13 @@ own document or the defaults. An import without a `channel_state` object
 leaves the matrices as they are (with a warning when it has `settings`). It never
 changes the channel list, a passphrase or a host setting. Importing the
 gateway's own export is a no-op, and `restart_required` is set only when
-`DECODER` or `ENCODER` changed (`LOG_LEVEL` and the matrices apply at once).
+`DECODER`, `ENCODER`, `GPU_FLOWS` or `GPU_FLOWS_HOST` changed (`LOG_LEVEL` and
+the matrices apply at once).
 Everything it skips is listed in the answer's `warnings` (and logged as
-`config_import_warning`). An export of 1.5.1-lm.1 to lm.3 (every setting at
+`config_import_warning`). An export of 1.5.1-lm.1 to lm.4 (every setting at
 the top, `origin`, `channels`) imports without error: of the owned settings
 only those the exporting gateway had stored (`origin: file`) and that are not
-the default are taken (lm.3 marked everything an import carried as `file`); its
+the default are taken (lm.3 and lm.4 marked everything an import carried as `file`); its
 channels, its host and environment settings are skipped with a warning.
 Such an export, and `KEY=value` lines, leave the channel state as it is.
 

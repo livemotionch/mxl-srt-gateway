@@ -225,7 +225,7 @@ void readConfigFile(std::string const& path, std::map<std::string, std::string>*
 LoadedConfig loadConfig(std::map<std::string, std::string> const& env);
 
 // The settings the gateway owns and stores itself (settings.json; PUT /api/v1/config, export, import):
-// DECODER, ENCODER, LOG_LEVEL. The others describe the host or the deployment and come from the
+// DECODER, ENCODER, GPU_FLOWS, GPU_FLOWS_HOST, LOG_LEVEL. The others describe the host or the deployment and come from the
 // environment (or SRTGW_CONFIG_FILE).
 std::vector<std::string> ownedKeys();
 bool isOwnedKey(std::string const& key);

@@ -80,6 +80,8 @@ TEST_CASE("GPU_FLOWS and GPU_FLOWS_HOST: defaults, values, export")
     CHECK_THROWS_AS(loadFromSources({}, "", {{"GPU_FLOWS_HOST", "never"}}), ConfigError);
     CHECK(isRestartKey("GPU_FLOWS"));
     CHECK(isRestartKey("GPU_FLOWS_HOST"));
+    // Owned settings since 1.5.1-lm.5: the stored one (origin File) is exported, the environment's is not.
+    CHECK(exportEnv(set) == "GPU_FLOWS_HOST=always\n");
     CHECK(configToJson(set, false).find("\"GPU_FLOWS_HOST\":\"always\"") != std::string::npos);
 }
 
@@ -1881,7 +1883,7 @@ TEST_CASE("a reset re-derives the settings derived from it and leaves the config
         CHECK_MESSAGE(json::has(exported, key), key);
     }
     CHECK(json::has(json::parse(exportBefore, &error), "NMOS_QUERY_ADDRESS"));
-    // Since 1.5.1-lm.4 an import of that full document takes only the owned settings, also with a
+    // Since 1.5.1-lm.5 an import of that full document takes only the owned settings, also with a
     // config file: the file's other settings stay as they are, none is added.
     auto const warnings = store.importJson(configToJson(store.snapshot(), false));
     CHECK_FALSE(warnings.empty());
@@ -1912,7 +1914,7 @@ TEST_CASE("a null id or srt is no id or srt")
     CHECK(store.config().channels[0].label == "camera");
 }
 
-// ---- 1.5.1-lm.4: the settings the gateway owns (settings.json), its channel state, export and import ----
+// ---- 1.5.1-lm.5: the settings the gateway owns (settings.json), its channel state, export and import ----
 
 namespace
 {
@@ -1971,7 +1973,7 @@ bool hasWarning(std::vector<std::string> const& warnings, std::string const& par
 
 TEST_CASE("owned settings: the list, PUT stores them in STATE_DIR/settings.json and they survive a restart")
 {
-    CHECK(ownedKeys() == std::vector<std::string>{"DECODER", "ENCODER", "LOG_LEVEL"});
+    CHECK(ownedKeys() == std::vector<std::string>{"DECODER", "ENCODER", "GPU_FLOWS", "GPU_FLOWS_HOST", "LOG_LEVEL"});
     auto const dir = freshStateDir("restart");
     auto const env = stackEnv(dir);
     {
@@ -2154,7 +2156,7 @@ TEST_CASE("import: an lm.3 full export applies only the owned settings, leaves t
     CHECK(hasWarning(warnings, "HOST_ID"));
     CHECK(hasWarning(warnings, "exporting gateway's environment: LOG_LEVEL"));
     CHECK(parsed(fileText(dir / "settings.json")).serialize() == "{\"DECODER\":\"cpu\"}");
-    // The lm.1–lm.3 shapes do not crash it either: null channels, a hand-written document, KEY=value lines.
+    // The lm.1–lm.4 shapes do not crash it either: null channels, a hand-written document, KEY=value lines.
     CHECK_NOTHROW(store.importJson("{\"channels\":null,\"DECODER\":null}"));
     CHECK(store.config().decoder == "auto");
     CHECK(hasWarning(store.importEnv("ENCODER=cpu\nWEB_PORT=1\n"), "WEB_PORT"));
@@ -2238,7 +2240,7 @@ TEST_CASE("SRTGW_CONFIG_FILE: one file with every setting, the channels and thei
     std::filesystem::remove_all(dir);
 }
 
-// ---- 1.5.1-lm.4 review: bad stored values, the channel state as a whole, PUT refusals, save before commit ----
+// ---- 1.5.1-lm.5 review: bad stored values, the channel state as a whole, PUT refusals, save before commit ----
 
 TEST_CASE("settings.json: a bad value or an unreadable file falls back to the defaults, the gateway still starts")
 {
@@ -2455,4 +2457,67 @@ TEST_CASE("SRTGW_CONFIG_FILE: a change that cannot be written is refused and not
     CHECK(store.snapshot().channelState.empty());
     CHECK(store.config().decoder == "auto");
     std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("GPU_FLOWS and GPU_FLOWS_HOST are owned settings: stored, restart flagged, exported, imported, bad values skipped")
+{
+    std::string value;
+    CHECK(ownedValueError("GPU_FLOWS", picojson::value(std::string("OFF")), &value).empty());
+    CHECK_FALSE(ownedValueError("GPU_FLOWS", picojson::value(std::string("on")), &value).empty());
+    CHECK(ownedValueError("GPU_FLOWS_HOST", picojson::value(std::string("always")), &value).empty());
+    CHECK_FALSE(ownedValueError("GPU_FLOWS_HOST", picojson::value(std::string("never")), &value).empty());
+
+    auto const dir = freshStateDir("gpu-flows");
+    auto const env = stackEnv(dir);
+    std::string exported;
+    {
+        // The stack's settings page PUTs them (x-store: function, x-apply: restart).
+        ConfigStore store(loadConfig(env));
+        store.putSettings(parsed("{\"GPU_FLOWS\":\"off\",\"GPU_FLOWS_HOST\":\"always\"}"));
+        CHECK(store.config().gpuFlows == "off");
+        CHECK(store.config().gpuFlowsHost == "always");
+        CHECK(store.snapshot().restartRequired);
+        CHECK(parsed(fileText(dir / "settings.json")).serialize() == "{\"GPU_FLOWS\":\"off\",\"GPU_FLOWS_HOST\":\"always\"}");
+        CHECK_THROWS_AS(store.putSettings(parsed("{\"GPU_FLOWS\":\"on\"}")), ConfigError);
+        CHECK(store.config().gpuFlows == "off");
+    }
+    {
+        ConfigStore restarted(loadConfig(env));
+        CHECK(restarted.config().gpuFlows == "off");
+        CHECK(restarted.config().gpuFlowsHost == "always");
+        CHECK(restarted.snapshot().origin.at("GPU_FLOWS") == ValueOrigin::File);
+        CHECK_FALSE(restarted.snapshot().restartRequired);
+        exported = exportJson(restarted.snapshot());
+        CHECK(json::fieldValue(parsed(exported), "settings").serialize() == "{\"GPU_FLOWS\":\"off\",\"GPU_FLOWS_HOST\":\"always\"}");
+        // Its own export imports as a no-op.
+        CHECK(restarted.importJson(exported).empty());
+        CHECK_FALSE(restarted.snapshot().restartRequired);
+    }
+    // Another gateway takes them from the export, and flags the restart that applies them.
+    auto const other = freshStateDir("gpu-flows-other");
+    ConfigStore fresh(loadConfig(stackEnv(other)));
+    fresh.importJson(exported);
+    CHECK(fresh.config().gpuFlows == "off");
+    CHECK(fresh.config().gpuFlowsHost == "always");
+    CHECK(fresh.snapshot().restartRequired);
+    // A value this version does not take: skipped with a warning, the current one stays.
+    auto const warnings = fresh.importJson("{\"version\":2,\"settings\":{\"GPU_FLOWS\":\"maybe\",\"GPU_FLOWS_HOST\":\"always\"},\"channel_state\":{}}");
+    CHECK(hasWarning(warnings, "not imported, GPU_FLOWS"));
+    CHECK(fresh.config().gpuFlows == "off");
+    // An lm.4 export (every key origin `file`): the defaults are not taken as set.
+    ConfigStore lm4(loadConfig(stackEnv(freshStateDir("gpu-flows-lm4"))));
+    auto old = parsed(configToJson(loadFromSources({{"GPU_FLOWS", "auto"}, {"GPU_FLOWS_HOST", "always"}}, "[]", {}), false));
+    lm4.importJson(old.serialize());
+    CHECK(lm4.config().gpuFlowsHost == "always");
+    CHECK(lm4.snapshot().origin.at("GPU_FLOWS") == ValueOrigin::Default);
+    CHECK(exportEnv(lm4.snapshot()) == "GPU_FLOWS_HOST=always\n");
+
+    // At start a bad stored value falls back to its default, the other one stays.
+    std::ofstream(dir / "settings.json") << "{\"GPU_FLOWS\":\"on\",\"GPU_FLOWS_HOST\":\"always\"}";
+    ConfigStore rolledBack(loadConfig(env));
+    CHECK(rolledBack.config().gpuFlows == "auto");
+    CHECK(rolledBack.snapshot().origin.at("GPU_FLOWS") == ValueOrigin::Default);
+    CHECK(rolledBack.config().gpuFlowsHost == "always");
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(other);
 }

@@ -1106,6 +1106,14 @@ std::string ownedValueError(std::string const& key, picojson::value const& value
     {
         valid = oneOf(v, {"auto", "nvenc", "cpu"});
     }
+    else if (key == "GPU_FLOWS")
+    {
+        valid = oneOf(v, {"auto", "off"});
+    }
+    else if (key == "GPU_FLOWS_HOST")
+    {
+        valid = oneOf(v, {"on-demand", "always"});
+    }
     else if (key == "LOG_LEVEL")
     {
         valid = oneOf(v, {"error", "warn", "warning", "info", "debug", "trace"});
@@ -1137,7 +1145,7 @@ std::string settingsErrorJson(SettingsError const& error)
 
 std::vector<std::string> ownedKeys()
 {
-    return {"DECODER", "ENCODER", "LOG_LEVEL"};
+    return {"DECODER", "ENCODER", "GPU_FLOWS", "GPU_FLOWS_HOST", "LOG_LEVEL"};
 }
 
 bool isOwnedKey(std::string const& key)

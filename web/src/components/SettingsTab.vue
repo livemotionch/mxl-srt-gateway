@@ -53,7 +53,7 @@ const ALIASES = ["SRTGW_PUBLIC_IP", "SRTGW_HISTORY_DURATION_NS"];
 const META = ["origin", "restart_required", "channels", "warnings", "owned", "settings_file"];
 const LIVE = ["LOG_LEVEL", "SRT_PEER_URL_HOST", "WIDGET_FRAME_ANCESTORS"];
 
-const owned = computed(() => live.config?.owned || ["DECODER", "ENCODER", "LOG_LEVEL"]);
+const owned = computed(() => live.config?.owned || ["DECODER", "ENCODER", "GPU_FLOWS", "GPU_FLOWS_HOST", "LOG_LEVEL"]);
 const settingsFile = computed(() => live.config?.settings_file || live.info?.settings_file || live.info?.config_file || "settings.json");
 const settings = computed(() => {
   const config = live.config || {};
@@ -129,7 +129,7 @@ async function doImport() {
     importMsg.value = {
       kind: warnings ? "err" : "ok",
       text:
-        "Imported. LOG_LEVEL and the audio matrices apply now; a changed DECODER or ENCODER after a restart. The channels were not changed." + warnings,
+        "Imported. LOG_LEVEL and the audio matrices apply now; a changed DECODER, ENCODER, GPU_FLOWS or GPU_FLOWS_HOST after a restart. The channels were not changed." + warnings,
     };
     importDraft.text = "";
     loadExport();
@@ -207,7 +207,7 @@ const seed = computed(() => live.config?.NMOS_SEED || "srtgw");
       <h3>Import</h3>
       <p class="note">
         An export replaces the stored {{ owned.join(", ") }} and sets the audio matrices of the channels it names. Everything else is skipped
-        and listed as a warning, also the channels and host settings of an export from 1.5.1-lm.3 or earlier. Keys set by the environment keep their value.
+        and listed as a warning, also the channels and host settings of an export from 1.5.1-lm.4 or earlier. Keys set by the environment keep their value.
       </p>
       <input type="file" accept="application/json,.json,.env,text/plain" aria-label="Open an exported file" @change="onFile" />
       <textarea v-model="importDraft.text" aria-label="Exported JSON or KEY=value lines" placeholder='{"settings": {"DECODER": "cpu"}, "channel_state": {}} or LOG_LEVEL=debug' style="margin-top: 0.5rem"></textarea>

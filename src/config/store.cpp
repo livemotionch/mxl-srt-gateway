@@ -218,7 +218,11 @@ std::string lowerCase(std::string text)
 // The default of an owned setting (loadFromSources).
 std::string ownedDefault(std::string const& key)
 {
-    return key == "LOG_LEVEL" ? "info" : "auto";
+    if (key == "LOG_LEVEL")
+    {
+        return "info";
+    }
+    return key == "GPU_FLOWS_HOST" ? "on-demand" : "auto";
 }
 
 ChannelConfig* channelById(Config& config, std::string const& id)
@@ -587,7 +591,7 @@ std::vector<std::string> ConfigStore::importJson(std::string const& text)
     auto const stateValue = json::fieldValue(root, "channel_state");
     if (auto const* settings = json::objectPtr(settingsValue))
     {
-        // An export of 1.5.1-lm.4 or later: {"format", "version", "settings", "channel_state"}.
+        // An export of 1.5.1-lm.5 or later: {"format", "version", "settings", "channel_state"}.
         for (auto const& item : *settings)
         {
             if (!isOwnedKey(item.first))
@@ -629,7 +633,7 @@ std::vector<std::string> ConfigStore::importJson(std::string const& text)
     }
     else
     {
-        // An export of 1.5.1-lm.1 to lm.3 (every setting at the top, `origin`, `channels`), or a
+        // An export of 1.5.1-lm.1 to lm.4 (every setting at the top, `origin`, `channels`), or a
         // hand-written {"KEY": value}. Of the owned settings only those the exporting gateway stored
         // (origin "file", or every given one without `origin`) are taken.
         auto const originValue = json::fieldValue(root, "origin");
@@ -648,7 +652,7 @@ std::vector<std::string> ConfigStore::importJson(std::string const& text)
             }
             std::string const source = hasOrigin ? json::fieldString(originValue, key, "default") : "file";
             auto const text = value->is<picojson::object>() || value->is<picojson::array>() ? value->serialize() : json::asString(*value, "");
-            // lm.1–lm.3 marked every setting an import carried as `file`, so their exports often say
+            // lm.1–lm.4 marked every setting an import carried as `file`, so their exports often say
             // `file` for a default: a default value there is not taken as set.
             bool const isDefault = hasOrigin && lowerCase(text) == ownedDefault(key);
             if (source == "file" && !isDefault)

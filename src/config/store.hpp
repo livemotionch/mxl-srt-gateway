@@ -17,7 +17,7 @@ namespace srtgw
 //   SRTGW_CHANNELS_JSON and the channel API, from whoever owns them (the orchestrator); they are not
 //   stored by the gateway. Every other setting comes from the environment.
 // - with SRTGW_CONFIG_FILE (standalone): that one file holds the settings, the channels and their
-//   channel_state, as before 1.5.1-lm.4.
+//   channel_state, as before 1.5.1-lm.5.
 //
 // The environment wins over both and is never written.
 class ConfigStore
@@ -47,7 +47,7 @@ public:
 
 private:
     LoadedConfig reloadUnlocked(std::map<std::string, std::string> const& values, std::set<std::string> const& reset) const;
-    // `replaceState`: the import is a channel_state as a whole (an export of 1.5.1-lm.4 or later).
+    // `replaceState`: the import is a channel_state as a whole (an export of 1.5.1-lm.5 or later).
     std::vector<std::string> importSettingsUnlocked(std::map<std::string, std::string> const& given, std::vector<std::string> warnings,
         std::map<std::string, std::string> const& channelState, bool replaceState);
     ChannelConfig upsertUnlocked(std::string const& jsonText, bool storeAudio);

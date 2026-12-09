@@ -173,7 +173,7 @@ HttpResponse Api::handle(HttpRequest const& request) const
             if (path.size() == 4 && path[2] == "config" && path[3] == "export" && request.method == "GET")
             {
                 // What the gateway owns: its stored settings and channel state. No channels, so no
-                // secrets (?secrets=1 changes nothing since 1.5.1-lm.4), no host or environment values.
+                // secrets (?secrets=1 changes nothing since 1.5.1-lm.5), no host or environment values.
                 if (request.query.find("format=env") != std::string::npos)
                 {
                     return text(200, exportEnv(store_.snapshot()), "text/plain; charset=utf-8");

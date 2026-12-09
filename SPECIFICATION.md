@@ -520,13 +520,13 @@ the writer finding it and locking it would delete it under the writer.
 
 Defaults do not collide with the sibling defaults under host networking.
 
-### 8.1 Ownership, persistence, export and import (1.5.1-lm.4)
+### 8.1 Ownership, persistence, export and import (1.5.1-lm.5)
 
 Every setting has one owner and is stored only there.
 
 | What | Owner | Stored |
 | --- | --- | --- |
-| `DECODER`, `ENCODER`, `LOG_LEVEL` | the gateway | `STATE_DIR/settings.json` (only the ones set) |
+| `DECODER`, `ENCODER`, `GPU_FLOWS`, `GPU_FLOWS_HOST`, `LOG_LEVEL` | the gateway | `STATE_DIR/settings.json` (only the ones set) |
 | audio matrix per channel (`PUT /channels/:id/matrix`: ingest `audio_outputs`, egress `egress.audio_tracks`) | the gateway | `STATE_DIR/channel-state.json`, by channel id |
 | every other setting of the table (host, ports, NMOS identity, MXL domain, `STATE_DIR`, history, shutdown, widget origins, peer URL host) | the host / deployment | the environment |
 | the channel list and the channel documents | the channel API's client (Livemotion's orchestrator) | not stored by the gateway (`SRTGW_CHANNELS_JSON` seeds them at start) |
@@ -555,12 +555,12 @@ Every setting has one owner and is stored only there.
   whose matrix is not in the import goes back, live, to its own document's
   audio or the defaults. Nothing else:
   channel definitions, host and environment settings in the document are
-  skipped and named in `warnings`. Exports of 1.5.1-lm.1 to lm.3 (all
+  skipped and named in `warnings`. Exports of 1.5.1-lm.1 to lm.4 (all
   settings at the top level, `origin`, `channels`) import without error: owned
   settings with `origin: file` and a value other than the default are taken
-  (lm.1–lm.3 marked everything an import carried as `file`), the rest is a warning. The own
-  export imports as a no-op; `restart_required` only when `DECODER` or
-  `ENCODER` changed.
+  (lm.1–lm.4 marked everything an import carried as `file`), the rest is a warning. The own
+  export imports as a no-op; `restart_required` only when `DECODER`,
+  `ENCODER`, `GPU_FLOWS` or `GPU_FLOWS_HOST` changed.
 - A channel created with an id that has stored audio gets it; a channel
   document (a `PUT`, or `SRTGW_CHANNELS_JSON` at start) that sets audio itself (`audio_outputs`, `audio_preset`,
   `egress.audio_tracks`, `egress.audio_preset`) replaces it; `DELETE` drops it.
