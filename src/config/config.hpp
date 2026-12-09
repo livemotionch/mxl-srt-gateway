@@ -188,6 +188,9 @@ struct LoadedConfig
     // {"audio_outputs": [...]} for an ingest, {"egress": {"audio_tracks": [...]}} for an egress).
     // Kept for ids that have no channel yet: it applies when the channel is created.
     std::map<std::string, std::string> channelState;
+    // Per channel id, the audio its own document gave it (or the defaults), without the matrix: what
+    // the channel goes back to when its stored matrix is dropped. Not stored; rebuilt from the documents.
+    std::map<std::string, std::string> documentAudio;
 };
 
 // A rejected PUT /api/v1/config: why, per setting.
@@ -224,6 +227,15 @@ bool isOwnedKey(std::string const& key);
 bool documentSetsAudio(picojson::value const& document);
 // The audio part of a channel, as LoadedConfig::channelState keeps it.
 std::string channelAudioDocument(ChannelConfig const& channel);
+// The audio part of a stored or imported channel state entry (audio_outputs, egress.audio_tracks, as
+// arrays), "" when it has none. `skipped` gets the other keys.
+std::string channelAudioPatch(picojson::value const& entry, std::vector<std::string>* skipped);
+// The default audio of a new channel of that direction ("ingest", "egress").
+std::string defaultAudioDocument(std::string const& direction);
+// Why `value` is no valid value of the owned setting `key` ("" when it is; then `text` is the value).
+std::string ownedValueError(std::string const& key, picojson::value const& value, std::string* text);
+// The 400 body of a refused PUT /api/v1/config: {"error", "fields": {KEY: why}}.
+std::string settingsErrorJson(SettingsError const& error);
 
 std::string channelToJson(ChannelConfig const& channel, bool includeSecrets);
 // What restarts a running channel when it changes: the channel document without `av` (applied live).

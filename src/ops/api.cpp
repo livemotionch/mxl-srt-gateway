@@ -430,15 +430,7 @@ HttpResponse Api::handle(HttpRequest const& request) const
     }
     catch (SettingsError const& ex)
     {
-        picojson::object fields;
-        for (auto const& item : ex.fields)
-        {
-            fields[item.first] = picojson::value(item.second);
-        }
-        picojson::object body;
-        body["error"] = picojson::value(std::string(ex.what()));
-        body["fields"] = picojson::value(fields);
-        return text(400, picojson::value(body).serialize());
+        return text(400, settingsErrorJson(ex));
     }
     catch (ConfigError const& ex)
     {

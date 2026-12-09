@@ -927,10 +927,20 @@ LoadedConfig loadConfig(std::map<std::string, std::string> const& env)
                     log::warn("settings_file_key_ignored", {{"file", settingsPath}, {"key", item.first}});
                     continue;
                 }
-                if (!item.second.is<picojson::null>())
+                if (item.second.is<picojson::null>())
                 {
-                    fileValues[item.first] = json::asString(item.second, "");
+                    continue;
                 }
+                // Each value on its own: one this version does not know (a rollback after a newer
+                // one stored it, a hand edit) falls back to the default instead of stopping the start.
+                std::string value;
+                auto const why = ownedValueError(item.first, item.second, &value);
+                if (!why.empty())
+                {
+                    log::warn("settings_file_value_ignored", {{"file", settingsPath}, {"key", item.first}, {"error", why}});
+                    continue;
+                }
+                fileValues[item.first] = value;
             }
         }
         auto const stateText = readText(statePath, &exists);
@@ -941,7 +951,7 @@ LoadedConfig loadConfig(std::map<std::string, std::string> const& env)
             if (!error.empty() || !root.is<picojson::object>())
             {
                 // Losing the matrices is better than not starting.
-                log::warn("channel_state_unreadable", {{"file", statePath}, {"error", error}});
+                log::warn("channel_state_unreadable", {{"file", statePath}, {"error", error.empty() ? "not a JSON object" : error}});
             }
             else
             {
@@ -949,17 +959,60 @@ LoadedConfig loadConfig(std::map<std::string, std::string> const& env)
             }
         }
     }
+    // Only the audio of each entry, and only entries that have audio.
+    for (auto it = channelState.begin(); it != channelState.end();)
+    {
+        std::string error;
+        std::vector<std::string> skipped;
+        auto const patch = channelAudioPatch(json::parse(it->second, &error), &skipped);
+        if (patch.empty())
+        {
+            log::warn("channel_state_entry_ignored", {{"channel", it->first}, {"error", "no audio_outputs or egress.audio_tracks array"}});
+            it = channelState.erase(it);
+            continue;
+        }
+        it->second = patch;
+        ++it;
+    }
     auto loaded = loadFromSources(fileValues, channelsJson, env);
     loaded.config.configFile = configPath;
     loaded.config.settingsFile = settingsPath;
     loaded.config.channelStateFile = statePath;
     loaded.channelState = channelState;
-    // The stored audio goes onto the channels it belongs to (seeded by SRTGW_CHANNELS_JSON or the file).
+    // The channels the orchestrator seeds (SRTGW_CHANNELS_JSON) whose document sets the audio itself:
+    // the document wins over a stored matrix, as on a PUT of the channel (ConfigStore::upsertChannel).
+    std::set<std::string> documentSetsIt;
+    bool const seeded = env.count("SRTGW_CHANNELS_JSON") != 0;
+    if (seeded)
+    {
+        std::string error;
+        auto const documents = json::parse(env.at("SRTGW_CHANNELS_JSON"), &error);
+        if (documents.is<picojson::array>())
+        {
+            for (auto const& document : documents.get<picojson::array>())
+            {
+                if (documentSetsAudio(document))
+                {
+                    documentSetsIt.insert(json::fieldString(document, "id", ""));
+                }
+            }
+        }
+    }
     for (auto& channel : loaded.config.channels)
     {
         auto const state = loaded.channelState.find(channel.id);
+        // What the channel goes back to without its matrix. A config file holds the channel with its
+        // matrix applied, so there that is the default of its direction.
+        loaded.documentAudio[channel.id] =
+            !seeded && state != loaded.channelState.end() ? defaultAudioDocument(channel.direction) : channelAudioDocument(channel);
         if (state == loaded.channelState.end())
         {
+            continue;
+        }
+        if (documentSetsIt.count(channel.id) != 0)
+        {
+            log::info("channel_state_replaced_by_document", {{"channel", channel.id}});
+            loaded.channelState.erase(state);
             continue;
         }
         auto const before = channel;
@@ -971,11 +1024,100 @@ LoadedConfig loadConfig(std::map<std::string, std::string> const& env)
         }
         catch (ConfigError const& ex)
         {
-            log::warn("channel_state_not_applied", {{"channel", channel.id}, {"error", ex.what()}});
+            log::warn("channel_state_entry_ignored", {{"channel", channel.id}, {"error", ex.what()}});
             channel = before;
+            loaded.channelState.erase(state);
         }
     }
     return loaded;
+}
+
+std::string channelAudioPatch(picojson::value const& entry, std::vector<std::string>* skipped)
+{
+    picojson::object patch;
+    if (!entry.is<picojson::object>())
+    {
+        return {};
+    }
+    for (auto const& field : entry.get<picojson::object>())
+    {
+        if (field.first == "audio_outputs" && field.second.is<picojson::array>())
+        {
+            patch["audio_outputs"] = field.second;
+            continue;
+        }
+        auto const tracks = json::fieldValue(field.second, "audio_tracks");
+        if (field.first == "egress" && tracks.is<picojson::array>())
+        {
+            picojson::object egress;
+            egress["audio_tracks"] = tracks;
+            patch["egress"] = picojson::value(egress);
+            for (auto const& sub : field.second.get<picojson::object>())
+            {
+                if (sub.first != "audio_tracks" && skipped != nullptr)
+                {
+                    skipped->push_back("egress." + sub.first);
+                }
+            }
+            continue;
+        }
+        if (skipped != nullptr)
+        {
+            skipped->push_back(field.first);
+        }
+    }
+    return patch.empty() ? std::string() : picojson::value(patch).serialize();
+}
+
+std::string defaultAudioDocument(std::string const& direction)
+{
+    return channelAudioDocument(direction == "egress" ? defaultEgress("x") : defaultIngest("x", 0));
+}
+
+std::string ownedValueError(std::string const& key, picojson::value const& value, std::string* text)
+{
+    if (!value.is<std::string>())
+    {
+        return "not a string";
+    }
+    auto const given = value.get<std::string>();
+    auto const v = lower(given);
+    bool valid = false;
+    if (key == "DECODER")
+    {
+        valid = oneOf(v, {"auto", "nvdec", "cpu"});
+    }
+    else if (key == "ENCODER")
+    {
+        valid = oneOf(v, {"auto", "nvenc", "cpu"});
+    }
+    else if (key == "LOG_LEVEL")
+    {
+        valid = oneOf(v, {"error", "warn", "warning", "info", "debug", "trace"});
+    }
+    else
+    {
+        return "not a setting the gateway stores";
+    }
+    if (!valid)
+    {
+        return "\"" + given + "\" is not a value of " + key;
+    }
+    *text = given;
+    return {};
+}
+
+std::string settingsErrorJson(SettingsError const& error)
+{
+    picojson::object fields;
+    for (auto const& item : error.fields)
+    {
+        fields[item.first] = picojson::value(item.second);
+    }
+    picojson::object body;
+    body["error"] = picojson::value(std::string(error.what()));
+    body["fields"] = picojson::value(fields);
+    return picojson::value(body).serialize();
 }
 
 std::vector<std::string> ownedKeys()
