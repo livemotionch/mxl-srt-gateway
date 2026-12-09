@@ -1,11 +1,18 @@
 #include "config/store.hpp"
 
 #include "util/jsonutil.hpp"
+#include "util/logging.hpp"
 
 #include <algorithm>
-#include <fstream>
+#include <cctype>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
 #include <set>
 #include <sstream>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace srtgw
 {
@@ -97,6 +104,121 @@ std::string aliasOf(std::string const& key)
     auto const it = aliases.find(key);
     return it == aliases.end() ? std::string() : it->second;
 }
+
+// Writes `text` to `path` through a temporary file in the same directory (fsync, rename), so a
+// crash leaves the old file or the new one, never a half-written one.
+void writeFileAtomically(std::string const& path, std::string const& text)
+{
+    std::error_code ec;
+    auto const parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty())
+    {
+        std::filesystem::create_directories(parent, ec);
+    }
+    auto const temporary = path + ".tmp";
+    int const fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0)
+    {
+        throw ConfigError("cannot write " + temporary + ": " + std::strerror(errno));
+    }
+    std::size_t done = 0;
+    bool ok = true;
+    while (done < text.size())
+    {
+        auto const n = ::write(fd, text.data() + done, text.size() - done);
+        if (n < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        if (n <= 0)
+        {
+            ok = false;
+            break;
+        }
+        done += static_cast<std::size_t>(n);
+    }
+    ok = ok && ::fsync(fd) == 0;
+    ok = (::close(fd) == 0) && ok;
+    if (!ok)
+    {
+        ::unlink(temporary.c_str());
+        throw ConfigError("cannot write " + temporary);
+    }
+    if (std::rename(temporary.c_str(), path.c_str()) != 0)
+    {
+        ::unlink(temporary.c_str());
+        throw ConfigError("cannot replace " + path + ": " + std::strerror(errno));
+    }
+}
+
+picojson::value channelStateJson(std::map<std::string, std::string> const& state)
+{
+    picojson::object out;
+    for (auto const& item : state)
+    {
+        std::string error;
+        out[item.first] = json::parse(item.second, &error);
+    }
+    return picojson::value(out);
+}
+
+// SRTGW_CONFIG_FILE: the settings that come from the file (see fileGlobals), the channels with their
+// secrets and the channel state.
+std::string configFileText(LoadedConfig const& loaded)
+{
+    std::string error;
+    auto document = json::parse(configToJson(loaded, true), &error);
+    auto& object = document.get<picojson::object>();
+    for (auto const& key : globalKeys())
+    {
+        auto const origin = loaded.origin.find(key);
+        if (origin == loaded.origin.end() || origin->second != ValueOrigin::File)
+        {
+            object.erase(key);
+        }
+    }
+    for (auto const* meta : {"origin", "restart_required", "owned", "settings_file"})
+    {
+        object.erase(meta);
+    }
+    object["channel_state"] = channelStateJson(loaded.channelState);
+    return document.serialize() + "\n";
+}
+
+// The keys present (and not null) in an object, as one list for a warning.
+std::string joined(std::vector<std::string> const& keys)
+{
+    std::string out;
+    for (auto const& key : keys)
+    {
+        out += (out.empty() ? "" : ", ") + key;
+    }
+    return out;
+}
+
+std::string lowerCase(std::string text)
+{
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return text;
+}
+
+// The default of an owned setting (loadFromSources).
+std::string ownedDefault(std::string const& key)
+{
+    return key == "LOG_LEVEL" ? "info" : "auto";
+}
+
+ChannelConfig* channelById(Config& config, std::string const& id)
+{
+    for (auto& channel : config.channels)
+    {
+        if (channel.id == id)
+        {
+            return &channel;
+        }
+    }
+    return nullptr;
+}
 } // namespace
 
 ConfigStore::ConfigStore(LoadedConfig loaded)
@@ -122,45 +244,72 @@ void ConfigStore::setRestartRequired(bool value)
     loaded_.restartRequired = value;
 }
 
-void ConfigStore::persistUnlocked() const
+void ConfigStore::saveSettingsUnlocked(LoadedConfig const& loaded) const
 {
-    if (loaded_.config.configFile.empty())
+    if (!loaded.config.configFile.empty())
+    {
+        writeFileAtomically(loaded.config.configFile, configFileText(loaded));
+        return;
+    }
+    if (loaded.config.settingsFile.empty())
     {
         return;
     }
-    // Only the settings that come from the file go back into it (see fileGlobals): a default, a
-    // derived value, a setting reset with null and the environment's values stay out of it.
-    std::string error;
-    auto document = json::parse(configToJson(loaded_, true), &error);
-    auto& object = document.get<picojson::object>();
-    for (auto const& key : globalKeys())
+    // Only the owned settings that were set (origin File): no default, no environment value, no
+    // channel. A null reset removes the key.
+    auto const values = globalValues(loaded.config);
+    picojson::object out;
+    for (auto const& key : ownedKeys())
     {
-        auto const origin = loaded_.origin.find(key);
-        if (origin == loaded_.origin.end() || origin->second != ValueOrigin::File)
+        auto const origin = loaded.origin.find(key);
+        if (origin != loaded.origin.end() && origin->second == ValueOrigin::File)
         {
-            object.erase(key);
+            out[key] = picojson::value(values.at(key));
         }
     }
-    auto const text = document.serialize();
-    auto const path = loaded_.config.configFile;
-    auto const temporary = path + ".tmp";
+    writeFileAtomically(loaded.config.settingsFile, picojson::value(out).serialize(true));
+}
+
+void ConfigStore::saveChannelStateUnlocked() const
+{
+    if (!loaded_.config.configFile.empty())
     {
-        std::ofstream out(temporary, std::ios::trunc);
-        if (!out)
-        {
-            throw ConfigError("cannot write " + temporary);
-        }
-        out << text << '\n';
+        writeFileAtomically(loaded_.config.configFile, configFileText(loaded_));
+        return;
     }
-    if (std::rename(temporary.c_str(), path.c_str()) != 0)
+    if (loaded_.config.channelStateFile.empty())
     {
-        throw ConfigError("cannot replace " + path);
+        return;
+    }
+    // The matrix already applies live: a state volume that cannot be written costs it after a
+    // restart, it does not refuse the change.
+    try
+    {
+        picojson::object out;
+        out["version"] = picojson::value(1.0);
+        out["channel_state"] = channelStateJson(loaded_.channelState);
+        writeFileAtomically(loaded_.config.channelStateFile, picojson::value(out).serialize(true));
+    }
+    catch (ConfigError const& ex)
+    {
+        log::warn("channel_state_not_saved", {{"file", loaded_.config.channelStateFile}, {"error", ex.what()}});
     }
 }
 
 ChannelConfig ConfigStore::upsertChannel(std::string const& jsonText)
 {
     std::lock_guard const lock{mutex_};
+    return upsertUnlocked(jsonText, false);
+}
+
+ChannelConfig ConfigStore::setChannelAudio(std::string const& jsonText)
+{
+    std::lock_guard const lock{mutex_};
+    return upsertUnlocked(jsonText, true);
+}
+
+ChannelConfig ConfigStore::upsertUnlocked(std::string const& jsonText, bool storeAudio)
+{
     std::string error;
     auto const root = json::parse(jsonText, &error);
     if (!error.empty())
@@ -168,18 +317,7 @@ ChannelConfig ConfigStore::upsertChannel(std::string const& jsonText)
         throw ConfigError(error);
     }
     auto id = json::fieldString(root, "id", "");
-    ChannelConfig const* previous = nullptr;
-    if (!id.empty())
-    {
-        for (auto const& channel : loaded_.config.channels)
-        {
-            if (channel.id == id)
-            {
-                previous = &channel;
-                break;
-            }
-        }
-    }
+    ChannelConfig const* previous = id.empty() ? nullptr : channelById(loaded_.config, id);
     auto updated = channelFromJson(jsonText, previous);
     if (updated.id.empty())
     {
@@ -187,16 +325,7 @@ ChannelConfig ConfigStore::upsertChannel(std::string const& jsonText)
         while (true)
         {
             auto const candidate = "ch" + std::to_string(n++);
-            bool used = false;
-            for (auto const& channel : loaded_.config.channels)
-            {
-                if (channel.id == candidate)
-                {
-                    used = true;
-                    break;
-                }
-            }
-            if (!used)
+            if (channelById(loaded_.config, candidate) == nullptr)
             {
                 updated.id = candidate;
                 if (updated.label.empty())
@@ -216,25 +345,62 @@ ChannelConfig ConfigStore::upsertChannel(std::string const& jsonText)
         }
         updated.srt.localPort = std::stoi(assigned);
     }
-    auto next = loaded_.config;
-    bool replaced = false;
-    for (auto& channel : next.channels)
-    {
-        if (channel.id == updated.id)
+    auto state = loaded_.channelState;
+    bool const setsAudio = documentSetsAudio(root);
+    auto const stored = state.find(updated.id);
+    // A new channel (the orchestrator's POST after a restart, or before an import's state) gets the
+    // audio the gateway's matrix set for that id, unless its document sets the audio itself.
+    std::string const overlay = previous == nullptr && !setsAudio && stored != state.end() ? stored->second : std::string();
+    auto build = [&](std::string const& audio) {
+        auto next = loaded_.config;
+        auto channel = updated;
+        if (!audio.empty())
         {
-            channel = updated;
-            replaced = true;
-            break;
+            channel = channelFromJson(audio, &updated);
         }
-    }
-    if (!replaced)
+        if (auto* existing = channelById(next, channel.id))
+        {
+            *existing = channel;
+        }
+        else
+        {
+            next.channels.push_back(channel);
+        }
+        validateConfig(next);
+        return std::make_pair(next, channel);
+    };
+    std::pair<Config, ChannelConfig> result;
+    try
     {
-        next.channels.push_back(updated);
+        result = build(overlay);
     }
-    validateConfig(next);
-    loaded_.config = std::move(next);
-    persistUnlocked();
-    return updated;
+    catch (ConfigError const& ex)
+    {
+        if (overlay.empty())
+        {
+            throw;
+        }
+        log::warn("channel_state_not_applied", {{"channel", updated.id}, {"error", ex.what()}});
+        state.erase(updated.id);
+        result = build({});
+    }
+    if (storeAudio)
+    {
+        state[result.second.id] = channelAudioDocument(result.second);
+    }
+    else if (setsAudio)
+    {
+        // The document's audio wins (a stack that sets audio_preset owns it from now on).
+        state.erase(result.second.id);
+    }
+    bool const stateChanged = state != loaded_.channelState;
+    loaded_.config = std::move(result.first);
+    loaded_.channelState = std::move(state);
+    if (!loaded_.config.configFile.empty() || stateChanged)
+    {
+        saveChannelStateUnlocked();
+    }
+    return result.second;
 }
 
 bool ConfigStore::removeChannel(std::string const& id)
@@ -247,19 +413,22 @@ bool ConfigStore::removeChannel(std::string const& id)
     {
         return false;
     }
-    persistUnlocked();
+    bool const stateChanged = loaded_.channelState.erase(id) != 0;
+    if (!loaded_.config.configFile.empty() || stateChanged)
+    {
+        saveChannelStateUnlocked();
+    }
     return true;
 }
 
-void ConfigStore::replaceGlobals(std::map<std::string, std::string> const& values, std::set<std::string> const& reset)
+LoadedConfig ConfigStore::reloadUnlocked(std::map<std::string, std::string> const& values, std::set<std::string> const& reset) const
 {
-    std::lock_guard const lock{mutex_};
-    // From the file's settings only, so the derived ones are derived again (a reset of
+    // From the stored settings only, so the derived ones are derived again (a reset of
     // NMOS_REGISTRY_ADDRESS takes NMOS_QUERY_ADDRESS with it unless that one is set itself).
     auto fileValues = fileGlobals(loaded_);
     for (auto const& key : reset)
     {
-        // Back to the default (or the environment): the key and its other name leave the file values.
+        // Back to the default (or the environment): the key and its other name leave the stored values.
         fileValues.erase(key);
         auto const alias = aliasOf(key);
         if (!alias.empty())
@@ -275,114 +444,205 @@ void ConfigStore::replaceGlobals(std::map<std::string, std::string> const& value
             fileValues[key] = it->second;
         }
     }
-    std::string channels = "[";
-    bool first = true;
-    for (auto const& channel : loaded_.config.channels)
-    {
-        if (!first)
-        {
-            channels += ",";
-        }
-        first = false;
-        channels += channelToJson(channel, true);
-    }
-    channels += "]";
     // loadFromSources sets LOG_LEVEL as it applies (the environment first, lower case).
-    auto reloaded = loadFromSources(fileValues, channels, loaded_.env);
+    auto reloaded = loadFromSources(fileValues, "", loaded_.env);
+    // The channels stay as they are: settings never change them.
+    reloaded.config.channels = loaded_.config.channels;
+    auto const channelsOrigin = loaded_.origin.find("channels");
+    if (channelsOrigin != loaded_.origin.end())
+    {
+        reloaded.origin["channels"] = channelsOrigin->second;
+    }
     reloaded.config.configFile = loaded_.config.configFile;
+    reloaded.config.settingsFile = loaded_.config.settingsFile;
+    reloaded.config.channelStateFile = loaded_.config.channelStateFile;
+    reloaded.channelState = loaded_.channelState;
+    validateConfig(reloaded.config);
     // Only a changed value needs a restart, and only once the change is accepted.
     reloaded.restartRequired = loaded_.restartRequired || restartNeeded(loaded_.config, reloaded.config);
+    return reloaded;
+}
+
+void ConfigStore::replaceGlobals(std::map<std::string, std::string> const& values, std::set<std::string> const& reset)
+{
+    std::lock_guard const lock{mutex_};
+    auto reloaded = reloadUnlocked(values, reset);
+    saveSettingsUnlocked(reloaded);
     loaded_ = std::move(reloaded);
-    persistUnlocked();
+}
+
+void ConfigStore::putSettings(picojson::value const& body)
+{
+    std::lock_guard const lock{mutex_};
+    bool const standalone = !loaded_.config.configFile.empty();
+    std::map<std::string, std::string> values;
+    std::set<std::string> reset;
+    std::map<std::string, std::string> refused;
+    for (auto const& key : globalKeys())
+    {
+        if (!json::has(body, key))
+        {
+            continue;
+        }
+        auto const value = json::field(body, key);
+        auto const origin = loaded_.origin.find(key);
+        bool const pinned = origin != loaded_.origin.end() && origin->second == ValueOrigin::Env;
+        if (!standalone && !isOwnedKey(key))
+        {
+            refused[key] = "not stored by the gateway: it describes the host or the deployment and comes from the environment "
+                           "(or from SRTGW_CONFIG_FILE when the gateway runs with one)";
+        }
+        else if (value && pinned)
+        {
+            refused[key] = "set by the environment, which wins: change it there";
+        }
+        else if (value)
+        {
+            values[key] = json::asString(*value, "");
+        }
+        else
+        {
+            // A null resets the setting to its default (the stack's "reset" sends null).
+            reset.insert(key);
+        }
+    }
+    if (!refused.empty())
+    {
+        std::vector<std::string> keys;
+        for (auto const& item : refused)
+        {
+            keys.push_back(item.first);
+        }
+        throw SettingsError("not changed: " + joined(keys), refused);
+    }
+    auto reloaded = reloadUnlocked(values, reset);
+    saveSettingsUnlocked(reloaded);
+    loaded_ = std::move(reloaded);
 }
 
 std::vector<std::string> ConfigStore::importJson(std::string const& text)
 {
-    std::map<std::string, std::string> globals;
     std::string error;
     auto const root = json::parse(text, &error);
     if (!error.empty() || !root.is<picojson::object>())
     {
         throw ConfigError("import is not a JSON object");
     }
-    for (auto const& key : globalKeys())
+    std::vector<std::string> warnings;
+    std::map<std::string, std::string> given;
+    std::set<std::string> envOnSource;
+    std::map<std::string, std::string> channelState;
+    std::vector<std::string> notOwned;
+    auto const& object = root.get<picojson::object>();
+    // Sub-objects are held by value for as long as they are read (objectPtr of a temporary dangles).
+    auto const settingsValue = json::fieldValue(root, "settings");
+    auto const stateValue = json::fieldValue(root, "channel_state");
+    if (auto const* settings = json::objectPtr(settingsValue))
     {
-        // A missing key, and a null one, is the default (or the environment's value).
-        auto const value = json::field(root, key);
-        if (!value)
+        // An export of 1.5.1-lm.4 or later: {"format", "version", "settings", "channel_state"}.
+        for (auto const& item : *settings)
         {
-            continue;
+            if (!isOwnedKey(item.first))
+            {
+                notOwned.push_back(item.first);
+            }
+            else if (!item.second.is<picojson::null>())
+            {
+                given[item.first] = item.second.is<picojson::object>() || item.second.is<picojson::array>() ? item.second.serialize()
+                                                                                                            : json::asString(item.second, "");
+            }
         }
-        if (value->is<picojson::object>() || value->is<picojson::array>())
+        if (auto const* state = json::objectPtr(stateValue))
         {
-            globals[key] = value->serialize();
+            for (auto const& item : *state)
+            {
+                if (item.second.is<picojson::object>())
+                {
+                    channelState[item.first] = item.second.serialize();
+                }
+                else
+                {
+                    warnings.push_back("channel_state " + item.first + ": not an object, skipped");
+                }
+            }
         }
-        else
+        std::vector<std::string> unknown;
+        for (auto const& item : object)
         {
-            globals[key] = json::asString(*value, "");
+            if (item.first != "format" && item.first != "version" && item.first != "settings" && item.first != "channel_state" && item.first != "channels")
+            {
+                unknown.push_back(item.first);
+            }
+        }
+        if (!unknown.empty())
+        {
+            warnings.push_back("not imported, unknown keys: " + joined(unknown));
         }
     }
-    // The channel documents, held by value for the whole import. Until 1.5.1-lm.2 this loop ran over
-    // `json::field(root, "channels")->get<picojson::array>()`, an array inside a temporary that was
-    // destroyed before the loop's first step: every import with channels read freed memory and the
-    // gateway's own export segfaulted it.
-    auto const sent = json::fieldValue(root, "channels");
-    std::string channels;
-    if (!sent.is<picojson::null>())
+    else
     {
-        channels = sent.serialize();
-    }
-    std::lock_guard const lock{mutex_};
-    // An import builds every channel from its document and the defaults, like a new one. Only the
-    // passphrases carry over from the channel with the same id, when the document has none (an export
-    // without ?secrets=1 never has; "passphrase": null is none too, "" clears). They are put back on
-    // the parsed channel before the configuration is validated, so a channel that needs one (exposure
-    // "internet") imports from the gateway's own export, and the document itself is read unchanged.
-    std::set<std::string> imported;
-    auto keep = [&](picojson::value const& document, ChannelConfig& channel) {
-        imported.insert(channel.id);
-        for (auto const& old : loaded_.config.channels)
+        // An export of 1.5.1-lm.1 to lm.3 (every setting at the top, `origin`, `channels`), or a
+        // hand-written {"KEY": value}. Of the owned settings only those the exporting gateway stored
+        // (origin "file", or every given one without `origin`) are taken.
+        auto const originValue = json::fieldValue(root, "origin");
+        bool const hasOrigin = json::objectPtr(originValue) != nullptr;
+        for (auto const& key : globalKeys())
         {
-            if (old.id != channel.id)
+            auto const value = json::field(root, key);
+            if (!value)
             {
                 continue;
             }
-            if (!json::field(json::fieldValue(document, "srt"), "passphrase"))
+            if (!isOwnedKey(key))
             {
-                channel.srt.passphrase = old.srt.passphrase;
+                notOwned.push_back(key);
+                continue;
             }
-            if (!json::field(json::fieldValue(json::fieldValue(document, "backup"), "endpoint"), "passphrase"))
+            std::string const source = hasOrigin ? json::fieldString(originValue, key, "default") : "file";
+            auto const text = value->is<picojson::object>() || value->is<picojson::array>() ? value->serialize() : json::asString(*value, "");
+            // lm.1–lm.3 marked every setting an import carried as `file`, so their exports often say
+            // `file` for a default: a default value there is not taken as set.
+            bool const isDefault = hasOrigin && lowerCase(text) == ownedDefault(key);
+            if (source == "file" && !isDefault)
             {
-                channel.backup.endpoint.passphrase = old.backup.endpoint.passphrase;
+                given[key] = text;
             }
-        }
-    };
-    auto reloaded = loadFromSources(globals, channels, loaded_.env, keep);
-    // A passphrase can carry over only by id: say so when a channel that had one is not in the import.
-    std::vector<std::string> warnings;
-    for (auto const& old : loaded_.config.channels)
-    {
-        if ((!old.srt.passphrase.empty() || !old.backup.endpoint.passphrase.empty()) && imported.count(old.id) == 0)
-        {
-            warnings.push_back("channel " + old.id + " had a passphrase and is not in the import (no channel with that id): its passphrase is gone");
+            else if (source == "env")
+            {
+                envOnSource.insert(key);
+            }
         }
     }
-    reloaded.config.configFile = loaded_.config.configFile;
-    // Importing the same config again (the stack loads every function's export with a production)
-    // changes nothing and needs no restart; channels apply live.
-    reloaded.restartRequired = loaded_.restartRequired || restartNeeded(loaded_.config, reloaded.config);
-    loaded_ = std::move(reloaded);
-    persistUnlocked();
-    return warnings;
+    if (json::field(root, "channels"))
+    {
+        warnings.push_back("channels: not imported; the channel list is not part of the gateway's export (the orchestrator, or "
+                           "SRTGW_CONFIG_FILE, holds it), so the channels here are unchanged");
+    }
+    if (!notOwned.empty())
+    {
+        warnings.push_back("not imported, settings of the host or the deployment that the gateway does not store: " + joined(notOwned));
+    }
+    if (!envOnSource.empty())
+    {
+        warnings.push_back("not imported, set by the exporting gateway's environment: " +
+                           joined(std::vector<std::string>(envOnSource.begin(), envOnSource.end())));
+    }
+    std::lock_guard const lock{mutex_};
+    return importSettingsUnlocked(given, std::move(warnings), channelState);
 }
 
-void ConfigStore::importEnv(std::string const& text)
+std::vector<std::string> ConfigStore::importEnv(std::string const& text)
 {
-    std::map<std::string, std::string> values;
+    std::map<std::string, std::string> given;
+    std::vector<std::string> notOwned;
     std::istringstream in(text);
     std::string line;
     while (std::getline(in, line))
     {
+        if (!line.empty() && line.back() == '\r')
+        {
+            line.pop_back();
+        }
         if (line.empty() || line[0] == '#')
         {
             continue;
@@ -392,14 +652,121 @@ void ConfigStore::importEnv(std::string const& text)
         {
             continue;
         }
-        values[line.substr(0, eq)] = line.substr(eq + 1);
+        auto const key = line.substr(0, eq);
+        if (isOwnedKey(key))
+        {
+            given[key] = line.substr(eq + 1);
+        }
+        else
+        {
+            notOwned.push_back(key);
+        }
     }
-    replaceGlobals(values);
+    std::vector<std::string> warnings;
+    if (!notOwned.empty())
+    {
+        warnings.push_back("not imported, settings of the host or the deployment that the gateway does not store: " + joined(notOwned));
+    }
+    std::lock_guard const lock{mutex_};
+    return importSettingsUnlocked(given, std::move(warnings), {});
 }
 
-void ConfigStore::save() const
+std::vector<std::string> ConfigStore::importSettingsUnlocked(std::map<std::string, std::string> const& given, std::vector<std::string> warnings,
+    std::map<std::string, std::string> const& channelState)
 {
-    std::lock_guard const lock{mutex_};
-    persistUnlocked();
+    // The import replaces the owned settings: a given one is stored, any other is reset (removed
+    // from the settings file), except where this gateway's environment sets it.
+    std::map<std::string, std::string> values;
+    std::set<std::string> reset;
+    std::vector<std::string> pinnedHere;
+    for (auto const& key : ownedKeys())
+    {
+        auto const origin = loaded_.origin.find(key);
+        bool const pinned = origin != loaded_.origin.end() && origin->second == ValueOrigin::Env;
+        auto const it = given.find(key);
+        if (it != given.end() && pinned)
+        {
+            pinnedHere.push_back(key);
+        }
+        else if (it != given.end())
+        {
+            values[key] = it->second;
+        }
+        else
+        {
+            reset.insert(key);
+        }
+    }
+    if (!pinnedHere.empty())
+    {
+        warnings.push_back("not imported, set by this gateway's environment: " + joined(pinnedHere));
+    }
+    auto reloaded = reloadUnlocked(values, reset);
+    // The channel state: the audio the gateway's matrix set, per channel id. Only the audio is taken.
+    for (auto const& item : channelState)
+    {
+        std::string error;
+        auto const document = json::parse(item.second, &error);
+        picojson::object patch;
+        std::vector<std::string> skipped;
+        for (auto const& field : document.get<picojson::object>())
+        {
+            if (field.first == "audio_outputs" && field.second.is<picojson::array>())
+            {
+                patch["audio_outputs"] = field.second;
+            }
+            else if (field.first == "egress" && json::field(field.second, "audio_tracks") && json::fieldValue(field.second, "audio_tracks").is<picojson::array>())
+            {
+                picojson::object egress;
+                egress["audio_tracks"] = json::fieldValue(field.second, "audio_tracks");
+                patch["egress"] = picojson::value(egress);
+                for (auto const& sub : field.second.get<picojson::object>())
+                {
+                    if (sub.first != "audio_tracks")
+                    {
+                        skipped.push_back("egress." + sub.first);
+                    }
+                }
+            }
+            else
+            {
+                skipped.push_back(field.first);
+            }
+        }
+        if (!skipped.empty())
+        {
+            warnings.push_back("channel_state " + item.first + ": only the audio (audio_outputs, egress.audio_tracks) is imported; skipped: " + joined(skipped));
+        }
+        if (patch.empty())
+        {
+            continue;
+        }
+        auto const patchText = picojson::value(patch).serialize();
+        if (auto* channel = channelById(reloaded.config, item.first))
+        {
+            auto const id = channel->id;
+            *channel = channelFromJson(patchText, channel);
+            channel->id = id;
+            reloaded.channelState[id] = channelAudioDocument(*channel);
+        }
+        else if (!reloaded.config.configFile.empty())
+        {
+            warnings.push_back("channel_state " + item.first + ": no channel with that id, skipped");
+        }
+        else
+        {
+            reloaded.channelState[item.first] = patchText;
+            warnings.push_back("channel_state " + item.first + ": no channel with that id yet; its audio applies when the channel is created");
+        }
+    }
+    validateConfig(reloaded.config);
+    bool const stateChanged = reloaded.channelState != loaded_.channelState;
+    saveSettingsUnlocked(reloaded);
+    loaded_ = std::move(reloaded);
+    if (stateChanged && loaded_.config.configFile.empty())
+    {
+        saveChannelStateUnlocked();
+    }
+    return warnings;
 }
 } // namespace srtgw

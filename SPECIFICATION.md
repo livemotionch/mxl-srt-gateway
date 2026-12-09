@@ -433,13 +433,15 @@ corporate firewall. Therefore:
 - **NMOS & MXL:** node info, registration, senders/receivers with active
   parameters, the MXL domains and flows on the host (egress source picker).
 - **Status:** health, versions, process, per-channel counters.
-- **Settings:** effective configuration with origins, import/export, `KEY=value` export.
+- **Settings:** effective configuration with origins; the owned settings editable
+  (§8.1); export/import of what the gateway owns, `KEY=value` export.
 - REST under `/api/v1/…` (channels CRUD, status, statistics, config, info,
   domains), WebSocket `/api/v1/events`; `/livez`, `/readyz`, `/statusz`,
   `/metrics` on `WEB_PORT`.
 - Unauthenticated by design (lab network), like the siblings; SRT passphrases are
   write-only in the UI and returned by the API only on an explicit `?secrets=1`
-  (`GET /config/export`, `GET /channels/:id/peer-url`: the far end's `srt://` URL).
+  (`GET /channels/:id/peer-url`: the far end's `srt://` URL). The config export
+  never has them (§8.1).
 - Each channel's status has `peer_url` (the `srt://` URL the far end opens, without
   the passphrase), `connect_failures`, `last_failure` and `last_failure_at` (UTC) of
   its main link (README, "Caller failures and the peer URL").
@@ -472,8 +474,9 @@ The contract of mxl-webrtc-monitor 1.3.0, mxl-replay 1.4.0 and mxl-color-correct
 
 ## 8. Configuration
 
-Environment over JSON config file (`SRTGW_CONFIG_FILE`) over defaults; invalid
-configuration exits 78; global changes flagged `restart_required`.
+Environment over the stored settings (`STATE_DIR/settings.json`, or the JSON
+config file `SRTGW_CONFIG_FILE`) over defaults; invalid configuration exits 78;
+changes that need a restart are flagged `restart_required`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -488,7 +491,7 @@ The supervisor garbage-collects the output domain every 400 ms (`mxlGarbageColle
 flows no writer holds). It never runs while a flow writer is being created: a flow left by
 a killed run (same id, unlocked) is reopened by its new writer, and a collection between
 the writer finding it and locking it would delete it under the writer.
-| `STATE_DIR` | `/config` | config persistence and IS-05 `routes.json` |
+| `STATE_DIR` | `/config` | `settings.json`, `channel-state.json` (§8.1) and IS-05 `routes.json` |
 | `SHUTDOWN_TIMEOUT_S` | `10` | SIGTERM budget. Exit code is 143. All channels are asked to stop at once and end in parallel (no blocking wait: backoffs and SRT connects wake within 20 ms), well within it (`tests/integration/stop.sh`: under 1 s with 3 egress and 3 ingest channels) |
 | `DECODER` / `ENCODER` | `auto` | `auto`, `nvdec`/`nvenc`, `cpu` |
 | `SRT_PORT_RANGE` | `9000-9099` | allowed listener ports |
@@ -506,6 +509,47 @@ the writer finding it and locking it would delete it under the writer.
 | `LOG_LEVEL` | `info` | JSON logs |
 
 Defaults do not collide with the sibling defaults under host networking.
+
+### 8.1 Ownership, persistence, export and import (1.5.1-lm.4)
+
+Every setting has one owner and is stored only there.
+
+| What | Owner | Stored |
+| --- | --- | --- |
+| `DECODER`, `ENCODER`, `LOG_LEVEL` | the gateway | `STATE_DIR/settings.json` (only the ones set) |
+| audio matrix per channel (`PUT /channels/:id/matrix`: ingest `audio_outputs`, egress `egress.audio_tracks`) | the gateway | `STATE_DIR/channel-state.json`, by channel id |
+| every other setting of the table (host, ports, NMOS identity, MXL domain, `STATE_DIR`, history, shutdown, widget origins, peer URL host) | the host / deployment | the environment |
+| the channel list and the channel documents | the channel API's client (Livemotion's orchestrator) | not stored by the gateway (`SRTGW_CHANNELS_JSON` seeds them at start) |
+| A/V delays (`/api/v1/av`) | the A/V sync client | not stored (re-pushed) |
+
+- `PUT /api/v1/config` takes the changed keys; `null` resets one (the key
+  leaves the file). Without a config file a key that is not owned is a 400
+  with `fields: {KEY: why}`; with one, every key. A key the environment sets is
+  a 400 either way. Files are written atomically (temporary file, fsync, rename).
+- `GET /api/v1/config` lists every effective value with `origin`
+  (`env`, `file` for a stored one, `default`), `restart_required`, `owned`
+  (the keys above) and `settings_file`.
+- `GET /api/v1/config/export` → `{"format": "mxl-srt-gateway", "version": 2,
+  "settings": {stored owned settings}, "channel_state": {"<id>": {"audio_outputs"
+  | "egress": {"audio_tracks"}}}}`. No channels, secrets or host values.
+- `POST /api/v1/config/import` replaces the stored owned settings (a missing
+  one is reset; one the environment sets here is skipped) and sets the audio
+  of the channels in `channel_state` (an unknown id is kept and applies when
+  that channel is created; with a config file it is skipped). Nothing else:
+  channel definitions, host and environment settings in the document are
+  skipped and named in `warnings`. Exports of 1.5.1-lm.1 to lm.3 (all
+  settings at the top level, `origin`, `channels`) import without error: owned
+  settings with `origin: file` and a value other than the default are taken
+  (lm.1–lm.3 marked everything an import carried as `file`), the rest is a warning. The own
+  export imports as a no-op; `restart_required` only when `DECODER` or
+  `ENCODER` changed.
+- A channel created with an id that has stored audio gets it; a channel
+  document that sets audio itself (`audio_outputs`, `audio_preset`,
+  `egress.audio_tracks`, `egress.audio_preset`) replaces it; `DELETE` drops it.
+- `SRTGW_CONFIG_FILE` (standalone) replaces both files: it holds the set
+  settings, the channels (with passphrases) and `channel_state`, written on
+  every change, as before. Export and import are the same as without it; the
+  file is the backup of the channels.
 
 ---
 

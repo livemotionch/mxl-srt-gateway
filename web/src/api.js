@@ -19,7 +19,12 @@ async function request(path, { method = "GET", body, text = false, type } = {}) 
     }
   }
   if (!resp.ok) {
-    const reason = data && typeof data === "object" ? data.error : String(data || "").slice(0, 200);
+    let reason = data && typeof data === "object" ? data.error : String(data || "").slice(0, 200);
+    // Per-setting reasons (PUT /api/v1/config): "KEY: why".
+    if (data && typeof data === "object" && data.fields && typeof data.fields === "object") {
+      const fields = Object.entries(data.fields).map(([k, v]) => `${k}: ${v}`);
+      if (fields.length) reason = fields.join("; ");
+    }
     throw new Error(reason || `HTTP ${resp.status}`);
   }
   return data;

@@ -162,21 +162,9 @@ HttpResponse Api::handle(HttpRequest const& request) const
                     {
                         return text(400, "{\"error\":\"invalid json\"}");
                     }
-                    std::map<std::string, std::string> values;
-                    std::set<std::string> reset;
-                    for (auto const& key : globalKeys())
-                    {
-                        // A null resets the setting to its default (the stack's "reset" sends null).
-                        if (auto const value = json::field(root, key))
-                        {
-                            values[key] = json::asString(*value, "");
-                        }
-                        else if (json::has(root, key))
-                        {
-                            reset.insert(key);
-                        }
-                    }
-                    store_.replaceGlobals(values, reset);
+                    // Only the keys given; a null resets one. Without a config file only the owned
+                    // settings are accepted (and stored in STATE_DIR/settings.json).
+                    store_.putSettings(root);
                     // The level the store took (the environment first, lower case), at once.
                     log::setLevel(store_.config().logLevel);
                     return text(200, configToJson(store_.snapshot(), false));
@@ -184,19 +172,20 @@ HttpResponse Api::handle(HttpRequest const& request) const
             }
             if (path.size() == 4 && path[2] == "config" && path[3] == "export" && request.method == "GET")
             {
-                bool const secrets = request.query.find("secrets=1") != std::string::npos || request.query.find("secrets=true") != std::string::npos;
+                // What the gateway owns: its stored settings and channel state. No channels, so no
+                // secrets (?secrets=1 changes nothing since 1.5.1-lm.4), no host or environment values.
                 if (request.query.find("format=env") != std::string::npos)
                 {
-                    return text(200, configToEnv(store_.config()), "text/plain; charset=utf-8");
+                    return text(200, exportEnv(store_.snapshot()), "text/plain; charset=utf-8");
                 }
-                return text(200, configToJson(store_.snapshot(), secrets));
+                return text(200, exportJson(store_.snapshot()));
             }
             if (path.size() == 4 && path[2] == "config" && path[3] == "import" && request.method == "POST")
             {
                 std::vector<std::string> warnings;
                 if (!request.body.empty() && request.body.front() != '{' && request.body.front() != '[')
                 {
-                    store_.importEnv(request.body);
+                    warnings = store_.importEnv(request.body);
                 }
                 else
                 {
@@ -392,7 +381,8 @@ HttpResponse Api::handle(HttpRequest const& request) const
                         patch += ",\"egress\":{\"audio_preset\":\"" + json::fieldString(body, "egress_preset", "8x-stereo-aac") + "\"}";
                     }
                     patch += "}";
-                    auto const channel = store_.upsertChannel(patch);
+                    // The matrix is the gateway's own state: stored (channel-state.json) and exported.
+                    auto const channel = store_.setChannelAudio(patch);
                     (void)existing;
                     return text(200, channelToJson(channel, false));
                 }
@@ -437,6 +427,18 @@ HttpResponse Api::handle(HttpRequest const& request) const
             }
         }
         return text(404, "{\"error\":\"not found\"}");
+    }
+    catch (SettingsError const& ex)
+    {
+        picojson::object fields;
+        for (auto const& item : ex.fields)
+        {
+            fields[item.first] = picojson::value(item.second);
+        }
+        picojson::object body;
+        body["error"] = picojson::value(std::string(ex.what()));
+        body["fields"] = picojson::value(fields);
+        return text(400, picojson::value(body).serialize());
     }
     catch (ConfigError const& ex)
     {

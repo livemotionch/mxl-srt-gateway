@@ -285,6 +285,26 @@ bool oneOf(std::string const& value, std::initializer_list<char const*> allowed)
     }
     return false;
 }
+// channel_state: {"<id>": {partial channel document}}, objects only.
+std::map<std::string, std::string> readChannelState(picojson::value const& root)
+{
+    std::map<std::string, std::string> state;
+    // Held by value: objectPtr of the temporary fieldValue would dangle (the lm.2 import crash).
+    auto const held = json::fieldValue(root, "channel_state");
+    auto const* channels = json::objectPtr(held);
+    if (channels == nullptr)
+    {
+        return state;
+    }
+    for (auto const& item : *channels)
+    {
+        if (item.second.is<picojson::object>())
+        {
+            state[item.first] = item.second.serialize();
+        }
+    }
+    return state;
+}
 } // namespace
 
 ChannelConfig defaultIngest(std::string const& id, int port)
@@ -591,7 +611,7 @@ std::string assignListenerPort(Config const& config, ChannelConfig const& channe
 }
 
 LoadedConfig loadFromSources(std::map<std::string, std::string> const& fileValues, std::string const& channelsJsonFromFile,
-    std::map<std::string, std::string> const& envValues, ChannelOverlay const& overlay)
+    std::map<std::string, std::string> const& envValues)
 {
     LoadedConfig loaded;
     loaded.env = envValues;
@@ -772,10 +792,6 @@ LoadedConfig loadFromSources(std::map<std::string, std::string> const& fileValue
             for (auto const& item : root.get<picojson::array>())
             {
                 loaded.config.channels.push_back(channelFromJson(item.serialize(), nullptr));
-                if (overlay)
-                {
-                    overlay(item, loaded.config.channels.back());
-                }
             }
         }
     }
@@ -811,7 +827,8 @@ std::map<std::string, std::string> environmentValues()
     return values;
 }
 
-void readConfigFile(std::string const& path, std::map<std::string, std::string>* globals, std::string* channelsJson)
+void readConfigFile(std::string const& path, std::map<std::string, std::string>* globals, std::string* channelsJson,
+    std::map<std::string, std::string>* channelState)
 {
     std::ifstream in(path);
     if (!in)
@@ -851,6 +868,154 @@ void readConfigFile(std::string const& path, std::map<std::string, std::string>*
         }
         *channelsJson = channels->serialize();
     }
+    if (channelState != nullptr)
+    {
+        *channelState = readChannelState(root);
+    }
+}
+
+namespace
+{
+std::string readText(std::string const& path, bool* exists)
+{
+    std::ifstream in(path);
+    *exists = static_cast<bool>(in);
+    if (!in)
+    {
+        return {};
+    }
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    return buffer.str();
+}
+} // namespace
+
+LoadedConfig loadConfig(std::map<std::string, std::string> const& env)
+{
+    std::map<std::string, std::string> fileValues;
+    std::string channelsJson;
+    std::map<std::string, std::string> channelState;
+    std::string configPath;
+    std::string settingsPath;
+    std::string statePath;
+    if (env.count("SRTGW_CONFIG_FILE") != 0)
+    {
+        configPath = env.at("SRTGW_CONFIG_FILE");
+        readConfigFile(configPath, &fileValues, &channelsJson, &channelState);
+    }
+    else
+    {
+        auto const stateDir = env.count("STATE_DIR") != 0 ? env.at("STATE_DIR") : std::string("/config");
+        settingsPath = stateDir + "/settings.json";
+        statePath = stateDir + "/channel-state.json";
+        bool exists = false;
+        auto const text = readText(settingsPath, &exists);
+        if (exists)
+        {
+            std::string error;
+            auto const root = json::parse(text, &error);
+            if (!error.empty() || !root.is<picojson::object>())
+            {
+                // Written atomically, so this is a file edited by hand: start with the defaults
+                // rather than not at all; the next PUT /api/v1/config writes it again.
+                log::error("settings_file_unreadable", {{"file", settingsPath}, {"error", error.empty() ? "not a JSON object" : error}});
+            }
+            for (auto const& item : root.is<picojson::object>() ? root.get<picojson::object>() : picojson::object())
+            {
+                if (!isOwnedKey(item.first))
+                {
+                    log::warn("settings_file_key_ignored", {{"file", settingsPath}, {"key", item.first}});
+                    continue;
+                }
+                if (!item.second.is<picojson::null>())
+                {
+                    fileValues[item.first] = json::asString(item.second, "");
+                }
+            }
+        }
+        auto const stateText = readText(statePath, &exists);
+        if (exists)
+        {
+            std::string error;
+            auto const root = json::parse(stateText, &error);
+            if (!error.empty() || !root.is<picojson::object>())
+            {
+                // Losing the matrices is better than not starting.
+                log::warn("channel_state_unreadable", {{"file", statePath}, {"error", error}});
+            }
+            else
+            {
+                channelState = readChannelState(root);
+            }
+        }
+    }
+    auto loaded = loadFromSources(fileValues, channelsJson, env);
+    loaded.config.configFile = configPath;
+    loaded.config.settingsFile = settingsPath;
+    loaded.config.channelStateFile = statePath;
+    loaded.channelState = channelState;
+    // The stored audio goes onto the channels it belongs to (seeded by SRTGW_CHANNELS_JSON or the file).
+    for (auto& channel : loaded.config.channels)
+    {
+        auto const state = loaded.channelState.find(channel.id);
+        if (state == loaded.channelState.end())
+        {
+            continue;
+        }
+        auto const before = channel;
+        try
+        {
+            channel = channelFromJson(state->second, &before);
+            channel.id = before.id;
+            validateConfig(loaded.config);
+        }
+        catch (ConfigError const& ex)
+        {
+            log::warn("channel_state_not_applied", {{"channel", channel.id}, {"error", ex.what()}});
+            channel = before;
+        }
+    }
+    return loaded;
+}
+
+std::vector<std::string> ownedKeys()
+{
+    return {"DECODER", "ENCODER", "LOG_LEVEL"};
+}
+
+bool isOwnedKey(std::string const& key)
+{
+    auto const keys = ownedKeys();
+    return std::find(keys.begin(), keys.end(), key) != keys.end();
+}
+
+bool documentSetsAudio(picojson::value const& document)
+{
+    if (json::has(document, "audio_outputs") || json::has(document, "audio_preset"))
+    {
+        return true;
+    }
+    auto const egress = json::fieldValue(document, "egress");
+    return json::has(egress, "audio_tracks") || json::has(egress, "audio_preset") ||
+           oneOf(json::fieldString(egress, "preset", ""), {"8x-stereo-aac", "16ch-302m", "5.1+stereo", "stereo"});
+}
+
+std::string channelAudioDocument(ChannelConfig const& channel)
+{
+    std::string error;
+    auto const full = json::parse(channelToJson(channel, false), &error);
+    picojson::object out;
+    if (channel.direction == "egress")
+    {
+        picojson::object egress;
+        egress["audio_tracks"] = json::fieldValue(json::fieldValue(full, "egress"), "audio_tracks");
+        out["egress"] = picojson::value(egress);
+    }
+    else
+    {
+        out["audio_outputs"] = json::fieldValue(full, "audio_outputs");
+    }
+    return picojson::value(out).serialize();
 }
 
 std::string channelToJson(ChannelConfig const& channel, bool includeSecrets)
@@ -1185,6 +1350,9 @@ std::string configToJson(LoadedConfig const& loaded, bool includeSecrets)
     }
     obj["origin"] = picojson::value(origin);
     obj["restart_required"] = picojson::value(loaded.restartRequired);
+    // Without a config file only these are stored (and changed through PUT); with one, every setting.
+    obj["owned"] = json::stringList(ownedKeys());
+    obj["settings_file"] = picojson::value(cfg.configFile.empty() ? cfg.settingsFile : cfg.configFile);
     picojson::array channels;
     for (auto const& channel : cfg.channels)
     {
@@ -1206,34 +1374,54 @@ std::string importAnswer(LoadedConfig const& loaded, std::vector<std::string> co
     return answer.serialize();
 }
 
-std::string configToEnv(Config const& config)
+namespace
+{
+// The owned settings that are stored (set through PUT or an import), as the settings file holds them.
+std::map<std::string, std::string> storedOwned(LoadedConfig const& loaded)
+{
+    std::string error;
+    auto const all = json::parse(configToJson(loaded, false), &error);
+    std::map<std::string, std::string> values;
+    for (auto const& key : ownedKeys())
+    {
+        auto const origin = loaded.origin.find(key);
+        if (origin != loaded.origin.end() && origin->second == ValueOrigin::File)
+        {
+            values[key] = json::fieldString(all, key, "");
+        }
+    }
+    return values;
+}
+} // namespace
+
+std::string exportJson(LoadedConfig const& loaded)
+{
+    picojson::object obj;
+    obj["format"] = picojson::value(std::string("mxl-srt-gateway"));
+    obj["version"] = picojson::value(2.0);
+    picojson::object settings;
+    for (auto const& item : storedOwned(loaded))
+    {
+        settings[item.first] = picojson::value(item.second);
+    }
+    obj["settings"] = picojson::value(settings);
+    picojson::object state;
+    for (auto const& item : loaded.channelState)
+    {
+        std::string error;
+        state[item.first] = json::parse(item.second, &error);
+    }
+    obj["channel_state"] = picojson::value(state);
+    return picojson::value(obj).serialize();
+}
+
+std::string exportEnv(LoadedConfig const& loaded)
 {
     std::ostringstream out;
-    out << "HOST_ID=" << config.hostId << "\n";
-    out << "MXL_DOMAIN_SCAN_PATH=" << config.mxlDomainScanPath << "\n";
-    out << "MXL_OUTPUT_DOMAIN_DIR=" << config.mxlOutputDomainDir << "\n";
-    out << "MXL_OUTPUT_DOMAIN_ID=" << config.mxlOutputDomainId << "\n";
-    out << "DECODER=" << config.decoder << "\n";
-    out << "ENCODER=" << config.encoder << "\n";
-    out << "SRT_PORT_RANGE=" << config.srtPortMin << "-" << config.srtPortMax << "\n";
-    out << "NMOS_REGISTRY_ADDRESS=" << config.nmosRegistryAddress << "\n";
-    out << "NMOS_REGISTRY_PORT=" << config.nmosRegistryPort << "\n";
-    out << "NMOS_QUERY_ADDRESS=" << config.nmosQueryAddress << "\n";
-    out << "NMOS_QUERY_PORT=" << config.nmosQueryPort << "\n";
-    out << "NMOS_DNS_SD=" << (config.nmosDnsSd ? "true" : "false") << "\n";
-    out << "NMOS_PORT=" << config.nmosPort << "\n";
-    out << "NMOS_SEED=" << config.nmosSeed << "\n";
-    out << "NMOS_LABEL=" << config.nmosLabel << "\n";
-    out << "WEB_PORT=" << config.webPort << "\n";
-    out << "WIDGET_FRAME_ANCESTORS=" << config.widgetFrameAncestors << "\n";
-    out << "LOG_LEVEL=" << config.logLevel << "\n";
-    out << "NMOS_HOST_ADDRESS=" << config.hostAddress << "\n";
-    out << "SRTGW_PUBLIC_IP=" << config.hostAddress << "\n";
-    out << "SRT_PEER_URL_HOST=" << config.peerUrlHost << "\n";
-    out << "MXL_HISTORY_DURATION_MS=" << (config.historyDurationNs / 1000000) << "\n";
-    out << "STATE_DIR=" << config.stateDir << "\n";
-    out << "SHUTDOWN_TIMEOUT_S=" << config.shutdownTimeoutS << "\n";
-    out << "MXL_CLEANUP_ON_EXIT=" << (config.cleanupOnExit ? "true" : "false") << "\n";
+    for (auto const& item : storedOwned(loaded))
+    {
+        out << item.first << "=" << item.second << "\n";
+    }
     return out.str();
 }
 
@@ -1248,6 +1436,7 @@ std::string infoJson(Config const& config)
     obj["label"] = picojson::value(config.nmosLabel.empty() ? config.hostId : config.nmosLabel);
     obj["host_address"] = picojson::value(config.hostAddress);
     obj["config_file"] = picojson::value(config.configFile);
+    obj["settings_file"] = picojson::value(config.configFile.empty() ? config.settingsFile : config.configFile);
     return picojson::value(obj).serialize();
 }
 int codedReceiverIndex(std::string const& receiver)

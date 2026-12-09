@@ -64,8 +64,9 @@ It is labelled `io.dmf.mxl.revision`.
 
 ## Run
 
-Environment overrides the JSON file (`SRTGW_CONFIG_FILE`), which overrides the
-defaults. Unknown environment variables are ignored. Invalid configuration
+Environment overrides the stored settings (`STATE_DIR/settings.json`, or the
+JSON file `SRTGW_CONFIG_FILE` when it is set), which override the defaults
+(see "Settings, export and import" below). Unknown environment variables are ignored. Invalid configuration
 exits **78**. A port that cannot be bound, or a domain that cannot be created,
 exits **75**. SIGTERM exits **143**. A clean run that is stopped another way
 exits **0**. On SIGTERM every channel is asked to stop at once and they end in
@@ -74,12 +75,14 @@ gateway with any number of channels, connected or not, exits in under a second
 on the lab host (`tests/integration/stop.sh`; the Kubernetes examples give 30 s,
 `terminationGracePeriodSeconds`).
 
-State the process writes (the config file when `SRTGW_CONFIG_FILE` points
-there, and `routes.json` for IS-05 activations) lives under `STATE_DIR`
-(default `/config`). Mount that directory if it must survive a restart.
-Passphrases are stored in the config file in plain text, because that file is
-the secret; they are never logged and are omitted from the API unless
-`GET /api/v1/config/export?secrets=1` or `GET /api/v1/channels/:id/peer-url?secrets=1`.
+State the process writes lives under `STATE_DIR` (default `/config`):
+`settings.json` (the settings it owns), `channel-state.json` (the audio
+matrices) and `routes.json` (IS-05 activations). Mount that directory if it
+must survive a restart. With `SRTGW_CONFIG_FILE` the settings and the channels
+go into that file instead. Passphrases are stored in the config file in plain
+text, because that file is the secret; they are never logged and are omitted
+from the API unless `GET /api/v1/channels/:id/peer-url?secrets=1`. Without a
+config file the gateway does not store channels or passphrases at all.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -106,7 +109,69 @@ the secret; they are never logged and are omitted from the API unless
 | `SRT_PEER_URL_HOST` | empty | host name or IP in the channels' `peer_url` (the copyable `srt://` line) instead of the announced address, e.g. the node's or an edge's name when the announced address is a pod IP that nobody outside the cluster can reach. Only the peer URL uses it |
 | `HOST_ID` | hostname | identity used in the default seed. It is not announced as an address |
 | `LOG_LEVEL` | `info` | |
-| `SRTGW_CONFIG_FILE` | unset | JSON file of the settings above plus `channels` |
+| `SRTGW_CONFIG_FILE` | unset | standalone: one JSON file of the settings above, `channels` and `channel_state`, written on every change. Replaces `settings.json` and `channel-state.json` |
+
+### Settings, export and import
+
+Each setting has one owner. The gateway owns and stores **`DECODER`,
+`ENCODER` and `LOG_LEVEL`**, its own choices that do not depend on the host,
+plus the **audio matrices** set on the Audio tab (`PUT /channels/:id/matrix`).
+Everything else in the table describes the host or the deployment (addresses,
+ports, the NMOS identity, the MXL domain, `STATE_DIR`, shutdown and history)
+and comes from the environment. The channels belong to whoever creates them
+through the channel API or `SRTGW_CHANNELS_JSON` (in Livemotion's stack, the
+orchestrator), and the A/V delays to whoever sets them through `/api/v1/av`.
+
+- **Without `SRTGW_CONFIG_FILE`** (the default in a container):
+  `PUT /api/v1/config` takes only the owned settings, writes them to
+  `STATE_DIR/settings.json` (atomically: a temporary file, fsync, rename) and
+  answers 400 with `fields` for any other key (it would not survive a
+  restart). A `null` resets a setting: it leaves the file. A setting the
+  environment sets is refused (`fields` says so); it shows as `origin: env`,
+  wins at start and is never written. At start `settings.json` is read under
+  the environment; other keys in it are ignored and logged
+  (`settings_file_key_ignored`). The file has no channels.
+  `channel-state.json` keeps each channel's matrix by channel id; a channel
+  created with that id gets it back (the stack's channels after a restart),
+  a channel document that sets the audio itself (`audio_outputs`,
+  `audio_preset`, `egress.audio_tracks`, `egress.audio_preset`) replaces it,
+  and `DELETE` removes it. A state volume that cannot be written logs
+  `channel_state_not_saved` (the matrix still applies).
+- **With `SRTGW_CONFIG_FILE`** (standalone): that file holds every setting
+  that was set, the channels with their passphrases and `channel_state`, as
+  before 1.5.1-lm.4. `PUT /api/v1/config` takes every setting (not one the
+  environment sets). `STATE_DIR/settings.json` is not used. Back up that
+  file to keep the channels: the export no longer carries them.
+
+`GET /api/v1/config/export` holds only what the gateway owns, the same in both
+modes:
+
+```json
+{"format": "mxl-srt-gateway", "version": 2,
+ "settings": {"DECODER": "cpu"},
+ "channel_state": {"srt-1": {"audio_outputs": [{"channels": 16, "preset": "custom", "routes": [...]}]},
+                   "out-1": {"egress": {"audio_tracks": [...]}}}}
+```
+
+`settings` has the owned settings that are stored (not defaults, not the
+environment's). No channels, no secrets (`?secrets=1` is ignored), no host
+values. `?format=env` gives the stored owned settings as `KEY=value` lines.
+
+`POST /api/v1/config/import` applies that document: it replaces the stored
+owned settings (one that is missing is reset) and sets the audio of the
+channels `channel_state` names (only `audio_outputs` and
+`egress.audio_tracks`; for an id with no channel yet it is kept and applies
+when the channel is created; with a config file it is skipped). It never
+changes the channel list, a passphrase or a host setting. Importing the
+gateway's own export is a no-op, and `restart_required` is set only when
+`DECODER` or `ENCODER` changed (`LOG_LEVEL` and the matrices apply at once).
+Everything it skips is listed in the answer's `warnings` (and logged as
+`config_import_warning`). An export of 1.5.1-lm.1 to lm.3 (every setting at
+the top, `origin`, `channels`) imports without error: of the owned settings
+only those the exporting gateway had stored (`origin: file`) and that are not
+the default are taken (lm.3 marked everything an import carried as `file`); its
+channels, its host and environment settings are skipped with a warning.
+`KEY=value` lines work the same way.
 
 `/readyz` is 200 only when channels are up and, if `NMOS_REGISTRY_ADDRESS` is
 set, the Query API lists this node. `/livez` is 200 while the process is up.
@@ -125,14 +190,15 @@ runs on NVDEC or NVENC is its status's `video_codec_hw` (`nvdec`, `nvenc`,
 `no_nvenc_encoder`, `cuda_unavailable`, `open_failed`).
 
 REST, all under `/api/v1`: `GET /status`, `GET /info`, `GET /nmos`,
-`GET /domains`, `GET|PUT /config`, `GET /config/export` (`?format=env`,
-`?secrets=1`), `POST /config/import`, `GET|POST /channels`,
+`GET /domains`, `GET|PUT /config`, `GET /config/export` (`?format=env`),
+`POST /config/import`, `GET|POST /channels`,
 `GET|PUT|DELETE /channels/:id`, `PUT /channels/:id/matrix`,
 `POST /channels/:id/route`, `GET /channels/:id/status`, `GET /channels/:id/thumbnail`,
 `GET /channels/:id/peer-url` (`?secrets=1`, below),
 WebSocket `/api/v1/events`. Outside it: `GET /widgets` and `GET /widget/channel-status`
 (below). `GET /info` has the versions, the node label, the
-announced address and the config file. `GET /domains` lists the MXL domains
+announced address, the config file and `settings_file` (where the settings are
+stored). `GET /domains` lists the MXL domains
 under `MXL_DOMAIN_SCAN_PATH` with their flows. `egress.preset` is the x264
 preset; `egress.audio_preset` picks the audio tracks (`8x-stereo-aac`,
 `16ch-302m`, `5.1+stereo`, `stereo`).

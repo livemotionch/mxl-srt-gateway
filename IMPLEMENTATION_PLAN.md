@@ -101,9 +101,10 @@ both.
    The egress source picker uses
    `GET /api/v1/domains` and `POST /channels/:id/route`; that route does not
    change the receivers' IS-05 active parameters, and the next activation
-   replaces it. Without `SRTGW_CONFIG_FILE` the Settings tab only edits
-   `LOG_LEVEL` (a restart would forget the others). The export with
-   passphrases is a download only.
+   replaces it. Without `SRTGW_CONFIG_FILE` the Settings tab edits the owned
+   settings (`DECODER`, `ENCODER`, `LOG_LEVEL`, stored in
+   `STATE_DIR/settings.json` since 1.5.1-lm.4); the others come from the
+   environment. The export has no channels and no passphrases (1.5.1-lm.4).
 8. **Audio alignment (1.3.1).** The specification asks for an asynchronous
    resampler with drift compensation; soxr in libswresample has no
    compensation (`swr_set_compensation` fails with it), so up to 1.3.0 the
@@ -426,7 +427,7 @@ recorded there; A4000 and L4 are still open.
 | G7 Health and metrics | met | `/livez` is process liveness. `/readyz` (`src/ops/api.cpp`) is 200 only when channels are up and, with a registry, `NmosNode::registered` sees the node on the Query API. `/metrics` uses the `mxl_srt_gateway_` prefix. |
 | G8 Clean shutdown | met | SIGTERM stops channels, `httpDelete`s the node, optionally `removeOwnDomain`, and exits 143 (`src/main.cpp`). `SHUTDOWN_TIMEOUT_S` defaults to 10. `MXL_CLEANUP_ON_EXIT` defaults false. |
 | G9 IS-05 | met | Senders publish active `mxl_domain_id` and `mxl_flow_id`. Activation with `master_enable` false clears the route. Active routes are stored in `STATE_DIR/routes.json`. |
-| G10 Config export and import | met | `GET /api/v1/config/export` and `POST /api/v1/config/import`. Secrets are omitted unless `secrets=1`. An omitted passphrase on import keeps the stored one. |
+| G10 Config export and import | met | `GET /api/v1/config/export` and `POST /api/v1/config/import`. Since 1.5.1-lm.4 only what the gateway owns: the stored `DECODER`/`ENCODER`/`LOG_LEVEL` and the audio matrices (SPECIFICATION.md §8.1); no channels, secrets or host settings. |
 | G11 Image and CI | met | `.github/workflows/container.yaml` pushes `git-<sha7>` and `nightly-dev` on `main`, and `X.Y.Z`, `X.Y`, `X` on a `vX.Y.Z` tag. `latest` is not published. OCI labels include source, revision, licenses and `io.dmf.mxl.revision`. The runtime user is uid 1000. |
 | G12 Kubernetes example | met | `deploy/mxl-srt-gateway.yaml`: pod network, standard env, `/livez` and `/readyz`, grace period 30, MXL hostPath, writable `/config`, `supplementalGroups: [1000]`, no `hostIPC`. |
 | G13 Documentation | met | `README.md`, `CHANGELOG.md` 1.0.0, `SPECIFICATION.md` settings table. |
