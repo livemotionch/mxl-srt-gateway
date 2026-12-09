@@ -79,11 +79,11 @@ void ChannelManager::loadRoutes()
     {
         if (json::has(item.second, "video"))
         {
-            videoRoutes_[item.first] = read(*json::field(item.second, "video"));
+            videoRoutes_[item.first] = read(json::fieldValue(item.second, "video"));
         }
         if (json::has(item.second, "audio"))
         {
-            audioRoutes_[item.first] = read(*json::field(item.second, "audio"));
+            audioRoutes_[item.first] = read(json::fieldValue(item.second, "audio"));
         }
         if (auto const coded = json::field(item.second, "coded"); coded && coded->is<picojson::object>())
         {

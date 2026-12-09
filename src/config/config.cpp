@@ -972,23 +972,23 @@ ChannelConfig channelFromJson(std::string const& text, ChannelConfig const* prev
     }
     if (json::has(root, "srt"))
     {
-        channel.srt = srtFromJson(*json::field(root, "srt"), channel.srt);
+        channel.srt = srtFromJson(json::fieldValue(root, "srt"), channel.srt);
     }
     if (json::has(root, "backup"))
     {
-        auto const backup = *json::field(root, "backup");
+        auto const backup = json::fieldValue(root, "backup");
         channel.backup.enabled = json::fieldBool(backup, "enabled", channel.backup.enabled);
         channel.backup.failoverMs = json::fieldInt(backup, "failover_ms", channel.backup.failoverMs);
         channel.backup.failbackMs = json::fieldInt(backup, "failback_ms", channel.backup.failbackMs);
         channel.backup.force = json::fieldString(backup, "force", channel.backup.force);
         if (json::has(backup, "endpoint"))
         {
-            channel.backup.endpoint = srtFromJson(*json::field(backup, "endpoint"), channel.backup.endpoint);
+            channel.backup.endpoint = srtFromJson(json::fieldValue(backup, "endpoint"), channel.backup.endpoint);
         }
     }
     if (json::has(root, "program"))
     {
-        auto const program = *json::field(root, "program");
+        auto const program = json::fieldValue(root, "program");
         channel.program.select = json::fieldString(program, "select", channel.program.select);
         channel.program.number = json::fieldInt(program, "number", channel.program.number);
         channel.program.serviceName = json::fieldString(program, "service_name", channel.program.serviceName);
@@ -1000,7 +1000,7 @@ ChannelConfig channelFromJson(std::string const& text, ChannelConfig const* prev
     }
     if (json::has(root, "target"))
     {
-        channel.target = targetFromJson(*json::field(root, "target"), channel.target);
+        channel.target = targetFromJson(json::fieldValue(root, "target"), channel.target);
     }
     channel.sourceScan = json::fieldString(root, "source_scan", channel.sourceScan);
     channel.deinterlacer = json::fieldString(root, "deinterlacer", channel.deinterlacer);
@@ -1043,7 +1043,7 @@ ChannelConfig channelFromJson(std::string const& text, ChannelConfig const* prev
     channel.encoder = json::fieldString(root, "encoder", channel.encoder);
     if (json::has(root, "egress"))
     {
-        auto const egress = *json::field(root, "egress");
+        auto const egress = json::fieldValue(root, "egress");
         channel.egress.source = json::fieldString(egress, "source", channel.egress.source);
         if (json::has(egress, "streams"))
         {

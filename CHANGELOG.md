@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1-lm.3
+
+### Fixes
+
+- `POST /api/v1/config/import` with a JSON document that has `channels` crashed the gateway (segfault, no log line), also with its own `GET /api/v1/config/export` unchanged; the stack imports every function's export when it loads a production. `ConfigStore::importJson` looped over `json::field(root, "channels")->get<picojson::array>()`, an array inside a temporary `std::optional` that is destroyed before a range-for's first step (C++20), so it read freed memory while it matched passphrases to the channels. The channels are now held by value for the whole import (`json::fieldValue`).
+- A key that is present but `null` was read through an empty `std::optional` (undefined behaviour, possibly a crash): `srt`, `backup`, `backup.endpoint`, `program`, `target` and `egress` in a channel document (import, `POST /api/v1/channels`, `PUT /api/v1/channels/:id`), `channels` in an import, `audio_outputs`, `egress` and `audio_tracks` in `PUT /api/v1/channels/:id/matrix`, and `video`/`audio` in the saved routes. `null` now reads as absent everywhere; in an import, `"passphrase": null` keeps the passphrase like a missing one.
+- An import flags `restart_required` only when a setting that needs a restart changed (as `PUT /api/v1/config` does), not on every import: importing the same config again is a no-op, and channel changes apply live as before (only changed channels restart, new ones start, removed ones stop).
+
 ## 1.5.1-lm.2
 
 ### Features

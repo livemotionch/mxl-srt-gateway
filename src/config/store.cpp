@@ -8,6 +8,66 @@
 
 namespace srtgw
 {
+namespace
+{
+// The settings as their keys' strings, the way a config file holds them.
+std::map<std::string, std::string> globalValues(Config const& config)
+{
+    return {
+        {"HOST_ID", config.hostId},
+        {"MXL_DOMAIN_SCAN_PATH", config.mxlDomainScanPath},
+        {"MXL_OUTPUT_DOMAIN_DIR", config.mxlOutputDomainDir},
+        {"MXL_OUTPUT_DOMAIN_ID", config.mxlOutputDomainId},
+        {"DECODER", config.decoder},
+        {"ENCODER", config.encoder},
+        {"SRT_PORT_RANGE", std::to_string(config.srtPortMin) + "-" + std::to_string(config.srtPortMax)},
+        {"NMOS_REGISTRY_ADDRESS", config.nmosRegistryAddress},
+        {"NMOS_REGISTRY_PORT", std::to_string(config.nmosRegistryPort)},
+        {"NMOS_QUERY_ADDRESS", config.nmosQueryAddress},
+        {"NMOS_QUERY_PORT", std::to_string(config.nmosQueryPort)},
+        {"NMOS_DNS_SD", config.nmosDnsSd ? "true" : "false"},
+        {"NMOS_PORT", std::to_string(config.nmosPort)},
+        {"NMOS_SEED", config.nmosSeed},
+        {"NMOS_LABEL", config.nmosLabel},
+        {"NMOS_TAGS", config.nmosTagsJson},
+        {"WEB_PORT", std::to_string(config.webPort)},
+        {"WIDGET_FRAME_ANCESTORS", config.widgetFrameAncestors},
+        {"LOG_LEVEL", config.logLevel},
+        {"NMOS_HOST_ADDRESS", config.hostAddress},
+        {"SRTGW_PUBLIC_IP", config.hostAddress},
+        {"SRT_PEER_URL_HOST", config.peerUrlHost},
+        {"MXL_HISTORY_DURATION_MS", std::to_string(config.historyDurationNs / 1000000)},
+        {"SRTGW_HISTORY_DURATION_NS", std::to_string(config.historyDurationNs)},
+        {"STATE_DIR", config.stateDir},
+        {"SHUTDOWN_TIMEOUT_S", std::to_string(config.shutdownTimeoutS)},
+        {"MXL_CLEANUP_ON_EXIT", config.cleanupOnExit ? "true" : "false"},
+    };
+}
+
+// Whether `after` differs from `before` in a setting that only a restart applies. Channels are not
+// among them: the channel supervisor restarts the changed channels, starts the new ones and stops the
+// removed ones by itself.
+bool restartNeeded(Config const& before, Config const& after)
+{
+    auto const was = globalValues(before);
+    auto const now = globalValues(after);
+    for (auto const& key : globalKeys())
+    {
+        if (!isRestartKey(key))
+        {
+            continue;
+        }
+        auto const a = was.find(key);
+        auto const b = now.find(key);
+        if ((a == was.end()) != (b == now.end()) || (a != was.end() && a->second != b->second))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
 ConfigStore::ConfigStore(LoadedConfig loaded)
     : loaded_(std::move(loaded))
 {
@@ -150,35 +210,7 @@ bool ConfigStore::removeChannel(std::string const& id)
 void ConfigStore::replaceGlobals(std::map<std::string, std::string> const& values)
 {
     std::lock_guard const lock{mutex_};
-    std::map<std::string, std::string> fileValues = {
-        {"HOST_ID", loaded_.config.hostId},
-        {"MXL_DOMAIN_SCAN_PATH", loaded_.config.mxlDomainScanPath},
-        {"MXL_OUTPUT_DOMAIN_DIR", loaded_.config.mxlOutputDomainDir},
-        {"MXL_OUTPUT_DOMAIN_ID", loaded_.config.mxlOutputDomainId},
-        {"DECODER", loaded_.config.decoder},
-        {"ENCODER", loaded_.config.encoder},
-        {"SRT_PORT_RANGE", std::to_string(loaded_.config.srtPortMin) + "-" + std::to_string(loaded_.config.srtPortMax)},
-        {"NMOS_REGISTRY_ADDRESS", loaded_.config.nmosRegistryAddress},
-        {"NMOS_REGISTRY_PORT", std::to_string(loaded_.config.nmosRegistryPort)},
-        {"NMOS_QUERY_ADDRESS", loaded_.config.nmosQueryAddress},
-        {"NMOS_QUERY_PORT", std::to_string(loaded_.config.nmosQueryPort)},
-        {"NMOS_DNS_SD", loaded_.config.nmosDnsSd ? "true" : "false"},
-        {"NMOS_PORT", std::to_string(loaded_.config.nmosPort)},
-        {"NMOS_SEED", loaded_.config.nmosSeed},
-        {"NMOS_LABEL", loaded_.config.nmosLabel},
-        {"NMOS_TAGS", loaded_.config.nmosTagsJson},
-        {"WEB_PORT", std::to_string(loaded_.config.webPort)},
-        {"WIDGET_FRAME_ANCESTORS", loaded_.config.widgetFrameAncestors},
-        {"LOG_LEVEL", loaded_.config.logLevel},
-        {"NMOS_HOST_ADDRESS", loaded_.config.hostAddress},
-        {"SRTGW_PUBLIC_IP", loaded_.config.hostAddress},
-        {"SRT_PEER_URL_HOST", loaded_.config.peerUrlHost},
-        {"MXL_HISTORY_DURATION_MS", std::to_string(loaded_.config.historyDurationNs / 1000000)},
-        {"SRTGW_HISTORY_DURATION_NS", std::to_string(loaded_.config.historyDurationNs)},
-        {"STATE_DIR", loaded_.config.stateDir},
-        {"SHUTDOWN_TIMEOUT_S", std::to_string(loaded_.config.shutdownTimeoutS)},
-        {"MXL_CLEANUP_ON_EXIT", loaded_.config.cleanupOnExit ? "true" : "false"},
-    };
+    auto fileValues = globalValues(loaded_.config);
     // Only a changed value needs a restart, and only once the change is accepted.
     bool restart = loaded_.restartRequired;
     for (auto const& key : globalKeys())
@@ -220,7 +252,6 @@ void ConfigStore::replaceGlobals(std::map<std::string, std::string> const& value
 void ConfigStore::importJson(std::string const& text)
 {
     std::map<std::string, std::string> globals;
-    std::string channels;
     std::string error;
     auto const root = json::parse(text, &error);
     if (!error.empty() || !root.is<picojson::object>())
@@ -243,38 +274,36 @@ void ConfigStore::importJson(std::string const& text)
             globals[key] = json::fieldString(root, key, "");
         }
     }
-    if (json::has(root, "channels"))
+    // The channel documents, held by value for the whole import. Until 1.5.1-lm.2 the loop below ran
+    // over `json::field(root, "channels")->get<picojson::array>()`, an array inside a temporary that
+    // was destroyed before the loop's first step: every import with channels read freed memory and
+    // the gateway's own export segfaulted it.
+    auto const sent = json::fieldValue(root, "channels");
+    std::string channels;
+    if (!sent.is<picojson::null>())
     {
-        channels = json::field(root, "channels")->serialize();
+        channels = sent.serialize();
     }
-    auto const filePath = loaded_.config.configFile;
     std::lock_guard const lock{mutex_};
-    auto const previous = loaded_.config.channels;
     auto reloaded = loadFromSources(globals, channels, loaded_.env);
     for (auto& channel : reloaded.config.channels)
     {
+        // A passphrase that the import does not carry (an export without ?secrets=1 never does) stays.
         bool passphraseSent = false;
         bool backupPassphraseSent = false;
-        if (json::has(root, "channels") && json::field(root, "channels")->is<picojson::array>())
+        if (sent.is<picojson::array>())
         {
-            for (auto const& item : json::field(root, "channels")->get<picojson::array>())
+            for (auto const& item : sent.get<picojson::array>())
             {
                 if (json::fieldString(item, "id", "") != channel.id)
                 {
                     continue;
                 }
-                if (json::has(item, "srt") && json::has(*json::field(item, "srt"), "passphrase"))
-                {
-                    passphraseSent = true;
-                }
-                if (json::has(item, "backup") && json::has(*json::field(item, "backup"), "endpoint") &&
-                    json::has(*json::field(*json::field(item, "backup"), "endpoint"), "passphrase"))
-                {
-                    backupPassphraseSent = true;
-                }
+                passphraseSent = json::field(json::fieldValue(item, "srt"), "passphrase").has_value();
+                backupPassphraseSent = json::field(json::fieldValue(json::fieldValue(item, "backup"), "endpoint"), "passphrase").has_value();
             }
         }
-        for (auto const& old : previous)
+        for (auto const& old : loaded_.config.channels)
         {
             if (old.id != channel.id)
             {
@@ -290,8 +319,10 @@ void ConfigStore::importJson(std::string const& text)
             }
         }
     }
-    reloaded.config.configFile = filePath;
-    reloaded.restartRequired = true;
+    reloaded.config.configFile = loaded_.config.configFile;
+    // Importing the same config again (the stack loads every function's export with a production)
+    // changes nothing and needs no restart; channels apply live.
+    reloaded.restartRequired = loaded_.restartRequired || restartNeeded(loaded_.config, reloaded.config);
     loaded_ = std::move(reloaded);
     persistUnlocked();
 }

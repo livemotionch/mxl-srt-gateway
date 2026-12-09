@@ -369,17 +369,18 @@ HttpResponse Api::handle(HttpRequest const& request) const
                     {
                         patch += ",\"audio_preset\":\"" + json::fieldString(body, "preset", json::fieldString(body, "audio_preset", "sequential")) + "\"";
                     }
-                    if (json::has(body, "audio_outputs"))
+                    // A null value is no value (json::field), never an empty optional to dereference.
+                    if (auto const outputs = json::field(body, "audio_outputs"))
                     {
-                        patch += ",\"audio_outputs\":" + json::field(body, "audio_outputs")->serialize();
+                        patch += ",\"audio_outputs\":" + outputs->serialize();
                     }
-                    if (json::has(body, "egress"))
+                    if (auto const egress = json::field(body, "egress"))
                     {
-                        patch += ",\"egress\":" + json::field(body, "egress")->serialize();
+                        patch += ",\"egress\":" + egress->serialize();
                     }
-                    else if (json::has(body, "audio_tracks"))
+                    else if (auto const tracks = json::field(body, "audio_tracks"))
                     {
-                        patch += ",\"egress\":{\"audio_tracks\":" + json::field(body, "audio_tracks")->serialize() + "}";
+                        patch += ",\"egress\":{\"audio_tracks\":" + tracks->serialize() + "}";
                     }
                     else if (json::has(body, "egress_preset"))
                     {

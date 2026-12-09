@@ -49,6 +49,15 @@ inline std::optional<picojson::value> field(picojson::value const& value, std::s
     return it->second;
 }
 
+// The value at `key`, or null when it is missing or null (where `*field(...)` would read an empty optional).
+// It is a copy, so it may be kept and iterated: `field(...)->get<picojson::array>()` is a reference into a
+// temporary that is gone before a range-for over it begins (C++20), the 1.5.1-lm.2 import crash.
+inline picojson::value fieldValue(picojson::value const& value, std::string const& key)
+{
+    auto item = field(value, key);
+    return item ? std::move(*item) : picojson::value();
+}
+
 inline bool has(picojson::value const& value, std::string const& key)
 {
     auto const* obj = objectPtr(value);

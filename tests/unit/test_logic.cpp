@@ -1657,3 +1657,160 @@ TEST_CASE("metrics: av_delay_ms per channel and essence")
     CHECK(text.find("mxl_srt_gateway_av_delay_ms{channel=\"cam1\",essence=\"video\"} 40\n") != std::string::npos);
     CHECK(text.find("mxl_srt_gateway_av_delay_ms{channel=\"cam1\",essence=\"audio\"} 10\n") != std::string::npos);
 }
+
+namespace
+{
+// The gateway's own export of a store with one ingest channel like the stack's (`srt-1`: 16 audio routes,
+// egress audio tracks, a backup endpoint, av) and a passphrase that the export does not carry.
+ConfigStore importStore()
+{
+    auto loaded = loadFromSources({{"LOG_LEVEL", "info"}, {"HOST_ID", "livemixer-dev"}},
+        "[{\"direction\":\"ingest\",\"enabled\":true,\"id\":\"srt-1\",\"label\":\"srt-1\","
+        "\"srt\":{\"latency_ms\":120,\"local_port\":9000,\"mode\":\"listener\",\"passphrase\":\"correct horse battery\"},"
+        "\"backup\":{\"enabled\":false,\"endpoint\":{\"mode\":\"listener\",\"passphrase\":\"backup horse battery\"}},"
+        "\"av\":{\"video_delay_ms\":0,\"audio_delay_ms\":0},"
+        "\"target\":{\"height\":1080,\"rate\":\"50\",\"scan\":\"progressive\",\"width\":1920}}]",
+        {{"WEB_PORT", "18012"}, {"SRT_PORT_RANGE", "9000-9099"}, {"NMOS_HOST_ADDRESS", "10.1.2.3"}});
+    return ConfigStore(std::move(loaded));
+}
+
+std::string channelsOf(ConfigStore const& store)
+{
+    std::string out;
+    for (auto const& channel : store.config().channels)
+    {
+        out += channelToJson(channel, true) + "\n";
+    }
+    return out;
+}
+
+// An export without `origin` (an imported default is a file value afterwards).
+std::string withoutOrigin(std::string const& text)
+{
+    std::string error;
+    auto root = json::parse(text, &error);
+    root.get<picojson::object>().erase("origin");
+    return root.serialize();
+}
+
+std::string channelText(std::string const& id, int port, int latency)
+{
+    return "{\"direction\":\"ingest\",\"enabled\":true,\"id\":\"" + id + "\",\"label\":\"" + id + "\",\"srt\":{\"latency_ms\":" +
+           std::to_string(latency) + ",\"local_port\":" + std::to_string(port) + ",\"mode\":\"listener\"}}";
+}
+} // namespace
+
+// 1.5.1-lm.2 segfaulted on its own export (importJson walked a JSON array that was already freed).
+TEST_CASE("import: the gateway's own export imports back as a clean no-op")
+{
+    auto store = importStore();
+    auto const before = channelsOf(store);
+    REQUIRE(store.config().channels.size() == 1);
+    REQUIRE(store.config().channels[0].audioOutputs.size() == 1);
+    REQUIRE(store.config().channels[0].egress.audioTracks.size() == 8);
+    auto const exported = configToJson(store.snapshot(), false);
+    CHECK(exported.find("correct horse battery") == std::string::npos);
+    store.importJson(exported);
+    CHECK(channelsOf(store) == before);
+    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
+    CHECK(store.config().channels[0].backup.endpoint.passphrase == "backup horse battery");
+    CHECK_FALSE(store.snapshot().restartRequired);
+    CHECK(withoutOrigin(configToJson(store.snapshot(), false)) == withoutOrigin(exported));
+    // And again, with the secrets in it.
+    store.importJson(configToJson(store.snapshot(), true));
+    CHECK(channelsOf(store) == before);
+    CHECK_FALSE(store.snapshot().restartRequired);
+}
+
+TEST_CASE("import: a changed channel, channels added and removed, a changed global")
+{
+    auto store = importStore();
+    std::string error;
+    auto root = json::parse(configToJson(store.snapshot(), false), &error);
+    REQUIRE(error.empty());
+    auto& channels = root.get<picojson::object>()["channels"].get<picojson::array>();
+    REQUIRE(channels.size() == 1);
+    channels[0].get<picojson::object>()["srt"].get<picojson::object>()["latency_ms"] = picojson::value(250.0);
+    channels[0].get<picojson::object>()["label"] = picojson::value(std::string("camera 1"));
+    for (int i = 2; i <= 4; ++i)
+    {
+        channels.push_back(json::parse(channelText("srt-" + std::to_string(i), 9000 + i, 120), &error));
+    }
+    store.importJson(picojson::value(root).serialize());
+    auto config = store.config();
+    REQUIRE(config.channels.size() == 4);
+    CHECK(config.channels[0].srt.latencyMs == 250);
+    CHECK(config.channels[0].label == "camera 1");
+    CHECK(config.channels[0].srt.passphrase == "correct horse battery");
+    CHECK(config.channels[3].id == "srt-4");
+    CHECK(config.channels[3].srt.localPort == 9004);
+    // Channels apply live (the supervisor restarts only the changed ones): no restart needed.
+    CHECK_FALSE(store.snapshot().restartRequired);
+
+    // Remove two, keep srt-1 and srt-3.
+    channels.erase(channels.begin() + 3);
+    channels.erase(channels.begin() + 1);
+    store.importJson(picojson::value(root).serialize());
+    config = store.config();
+    REQUIRE(config.channels.size() == 2);
+    CHECK(config.channels[0].id == "srt-1");
+    CHECK(config.channels[1].id == "srt-3");
+    CHECK_FALSE(store.snapshot().restartRequired);
+
+    // Without any channel.
+    channels.clear();
+    store.importJson(picojson::value(root).serialize());
+    CHECK(store.config().channels.empty());
+    CHECK_FALSE(store.snapshot().restartRequired);
+
+    // A changed global that needs a restart does flag it; LOG_LEVEL alone does not.
+    root.get<picojson::object>()["LOG_LEVEL"] = picojson::value(std::string("debug"));
+    store.importJson(picojson::value(root).serialize());
+    CHECK(store.config().logLevel == "debug");
+    CHECK_FALSE(store.snapshot().restartRequired);
+    root.get<picojson::object>()["NMOS_PORT"] = picojson::value(19011.0);
+    store.importJson(picojson::value(root).serialize());
+    CHECK(store.config().nmosPort == 19011);
+    CHECK(store.snapshot().restartRequired);
+}
+
+TEST_CASE("import: a rejected import changes nothing; null and odd values do not crash")
+{
+    auto store = importStore();
+    auto const before = channelsOf(store);
+    CHECK_THROWS_AS(store.importJson("[1,2]"), ConfigError);
+    CHECK_THROWS_AS(store.importJson("{\"channels\":[" + channelText("a", 9001, 120) + "," + channelText("a", 9002, 120) + "]}"), ConfigError);
+    CHECK_THROWS_AS(store.importJson("{\"DECODER\":\"gpu\"}"), ConfigError);
+    CHECK(channelsOf(store) == before);
+    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
+    CHECK_FALSE(store.snapshot().restartRequired);
+
+    // A key that is there but null reads as absent, everywhere a sub-object is read.
+    store.importJson("{\"channels\":[{\"id\":\"srt-1\",\"direction\":\"ingest\",\"srt\":{\"local_port\":9000,\"mode\":\"listener\",\"passphrase\":null},"
+                     "\"backup\":{\"endpoint\":null},\"program\":null,\"target\":null,\"egress\":null,\"av\":null}]}");
+    REQUIRE(store.config().channels.size() == 1);
+    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
+    CHECK(store.config().channels[0].backup.endpoint.passphrase == "backup horse battery");
+    store.importJson("{\"channels\":[{\"id\":\"srt-1\",\"direction\":\"ingest\",\"srt\":null,\"backup\":null}]}");
+    CHECK(store.config().channels.size() == 1);
+    CHECK_THROWS_AS(store.importJson("{\"channels\":{}}"), ConfigError);
+    CHECK(store.config().channels.size() == 1);
+    store.importJson("{\"channels\":null}");
+    CHECK(store.config().channels.empty());
+    auto const channel = channelFromJson("{\"id\":\"x\",\"srt\":null,\"backup\":{\"endpoint\":null},\"program\":null,\"target\":null,\"egress\":null}", nullptr);
+    CHECK(channel.id == "x");
+}
+
+TEST_CASE("PUT of a channel and of the settings: the same document twice is a no-op")
+{
+    auto store = importStore();
+    auto const before = channelsOf(store);
+    auto const document = channelToJson(store.config().channels[0], false);
+    store.upsertChannel(document);
+    store.upsertChannel(document);
+    CHECK(channelsOf(store) == before);
+    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
+    store.replaceGlobals({{"HOST_ID", "livemixer-dev"}, {"LOG_LEVEL", "info"}});
+    CHECK(channelsOf(store) == before);
+    CHECK_FALSE(store.snapshot().restartRequired);
+}
