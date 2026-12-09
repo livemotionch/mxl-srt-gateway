@@ -58,17 +58,8 @@ int main()
     }).detach();
     try
     {
-        auto env = environmentValues();
-        std::map<std::string, std::string> fileValues;
-        std::string channelsJson;
-        std::string configPath;
-        if (env.count("SRTGW_CONFIG_FILE") != 0)
-        {
-            configPath = env.at("SRTGW_CONFIG_FILE");
-            readConfigFile(configPath, &fileValues, &channelsJson);
-        }
-        auto loaded = loadFromSources(fileValues, channelsJson, env);
-        loaded.config.configFile = configPath;
+        // SRTGW_CONFIG_FILE, else STATE_DIR/settings.json and channel-state.json, under the environment.
+        auto loaded = loadConfig(environmentValues());
         log::setLevel(loaded.config.logLevel);
         log::info("starting", {{"version", kVersion}, {"mxl", kMxlRef}, {"web_port", std::to_string(loaded.config.webPort)}});
         ConfigStore store(std::move(loaded));

@@ -81,8 +81,8 @@ const dir = (id) => live.channels.find((c) => c.id === id)?.direction || "";
       <dl class="kv">
         <dt>Memory</dt>
         <dd>{{ fmtBytes(proc.process_resident_bytes) }}</dd>
-        <dt>Config file</dt>
-        <dd><code>{{ info.config_file || "none (SRTGW_CONFIG_FILE unset)" }}</code></dd>
+        <dt>Settings file</dt>
+        <dd><code>{{ info.settings_file || info.config_file || "–" }}</code>{{ info.config_file ? " (SRTGW_CONFIG_FILE)" : "" }}</dd>
       </dl>
     </div>
   </div>

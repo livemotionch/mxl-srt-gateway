@@ -1,6 +1,6 @@
 <script setup>
 // Settings (SPECIFICATION.md §7, §8): every setting with its value and origin, edits saved with
-// PUT /api/v1/config, export (JSON document, KEY=value, with passphrases as a file only) and import.
+// PUT /api/v1/config, export (what the gateway owns: its stored settings and audio matrices) and import.
 import { computed, onMounted, ref } from "vue";
 import OriginBadge from "./OriginBadge.vue";
 import { api, copyText, download } from "../api.js";
@@ -50,9 +50,11 @@ const DESCRIPTIONS = {
   LOG_LEVEL: "error, warn, info, debug or trace. Applies at once.",
 };
 const ALIASES = ["SRTGW_PUBLIC_IP", "SRTGW_HISTORY_DURATION_NS"];
-const META = ["origin", "restart_required", "channels", "warnings"];
+const META = ["origin", "restart_required", "channels", "warnings", "owned", "settings_file"];
 const LIVE = ["LOG_LEVEL", "SRT_PEER_URL_HOST", "WIDGET_FRAME_ANCESTORS"];
 
+const owned = computed(() => live.config?.owned || ["DECODER", "ENCODER", "LOG_LEVEL"]);
+const settingsFile = computed(() => live.config?.settings_file || live.info?.settings_file || live.info?.config_file || "settings.json");
 const settings = computed(() => {
   const config = live.config || {};
   return Object.keys(config)
@@ -64,8 +66,9 @@ const settings = computed(() => {
         key,
         value: String(config[key] ?? ""),
         origin,
-        // Without a configuration file a restart forgets a saved value, so only the settings that apply at once are worth saving.
-        editable: origin !== "env" && !ALIASES.includes(key) && (hasConfigFile.value || LIVE.includes(key)),
+        // Without a configuration file the gateway stores only the settings it owns (settings.json in
+        // STATE_DIR); the others come from the environment.
+        editable: origin !== "env" && !ALIASES.includes(key) && (hasConfigFile.value || owned.value.includes(key)),
         // Applied at once (isRestartKey in src/config/config.cpp): LOG_LEVEL, SRT_PEER_URL_HOST, WIDGET_FRAME_ANCESTORS.
         restart: !LIVE.includes(key),
       };
@@ -107,16 +110,6 @@ async function save() {
 async function copy(text, what) {
   exportMsg.value = (await copyText(text)) ? `${what} copied.` : "Copy failed; select the text and copy it by hand.";
 }
-// The passphrases go into the file only; the page never shows them.
-async function downloadWithSecrets() {
-  try {
-    const text = JSON.stringify(await api.get("/api/v1/config/export?secrets=1"), null, 2);
-    download(`mxl-srt-gateway-${seed.value}-with-passphrases.json`, text + "\n");
-    exportMsg.value = "Downloaded with passphrases. Keep that file like a password.";
-  } catch (e) {
-    exportMsg.value = e.message;
-  }
-}
 function onFile(ev) {
   ev.target.files?.[0]?.text().then((t) => (importDraft.text = t));
 }
@@ -136,9 +129,7 @@ async function doImport() {
     importMsg.value = {
       kind: warnings ? "err" : "ok",
       text:
-        (importKind.value === "json"
-          ? "Imported. The channels, LOG_LEVEL, SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS apply now; a changed other setting after a restart. The channels are built from the document and the defaults; passphrases the document does not carry were kept for the channels with the same id."
-          : "Imported. A changed setting applies after a restart (LOG_LEVEL, SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS at once).") + warnings,
+        "Imported. LOG_LEVEL and the audio matrices apply now; a changed DECODER or ENCODER after a restart. The channels were not changed." + warnings,
     };
     importDraft.text = "";
     loadExport();
@@ -153,12 +144,13 @@ const seed = computed(() => live.config?.NMOS_SEED || "srtgw");
   <div class="panel">
     <h3>Configuration</h3>
     <p class="note" style="margin-top: 0">
-      Precedence: environment (ENV), then the configuration file (FILE), then the default. ENV settings are read-only here. Saved values go into
-      <code>{{ live.info?.config_file || "SRTGW_CONFIG_FILE" }}</code> and apply when the gateway starts again, except LOG_LEVEL, SRT_PEER_URL_HOST and
+      Precedence: environment (ENV), then the stored value (FILE), then the default. ENV settings are read-only here. Saved values go into
+      <code>{{ settingsFile }}</code> and apply when the gateway starts again, except LOG_LEVEL, SRT_PEER_URL_HOST and
       WIDGET_FRAME_ANCESTORS, which apply at once. Channels are set on the Channels and Audio tabs and apply at once.
     </p>
     <div v-if="live.info && !hasConfigFile" class="warnbox">
-      SRTGW_CONFIG_FILE is not set: nothing is written to a file. Only LOG_LEVEL, SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS can be changed here (until the gateway restarts, like channel changes).
+      SRTGW_CONFIG_FILE is not set: the gateway stores the settings it owns ({{ owned.join(", ") }}) in <code>{{ settingsFile }}</code>.
+      The other settings describe the host and come from the environment; the channels come from whoever manages them (e.g. the orchestrator).
     </div>
     <div class="actions" style="margin-top: 0">
       <span class="spacer"></span>
@@ -195,8 +187,8 @@ const seed = computed(() => live.config?.NMOS_SEED || "srtgw");
     <div class="panel">
       <h3>Export</h3>
       <p class="note">
-        Every setting and every channel as one JSON document, without passphrases (<code>passphrase_set</code> tells which channels have one).
-        The copy with passphrases is a download only.
+        What the gateway owns: the settings stored here ({{ owned.join(", ") }}) and the audio matrices set on the Audio tab.
+        No channels, no passphrases, nothing of the host.<span v-if="hasConfigFile"> To back up the channels, copy <code>{{ settingsFile }}</code>.</span>
       </p>
       <div class="actions" style="margin-top: 0">
         <span class="msg ok" style="margin: 0">{{ exportMsg }}</span>
@@ -206,7 +198,6 @@ const seed = computed(() => live.config?.NMOS_SEED || "srtgw");
       </div>
       <pre style="max-height: 320px">{{ exportDoc }}</pre>
       <div class="actions">
-        <button class="btn secondary" title="GET /api/v1/config/export?secrets=1, saved as a file" @click="downloadWithSecrets">Download with passphrases</button>
         <span class="spacer"></span>
         <button class="btn secondary" :disabled="!envText" @click="copy(envText, 'KEY=value list')">Copy KEY=value</button>
         <button class="btn secondary" :disabled="!envText" @click="download(`mxl-srt-gateway-${seed}.env`, envText, 'text/plain')">Download KEY=value</button>
@@ -215,11 +206,11 @@ const seed = computed(() => live.config?.NMOS_SEED || "srtgw");
     <div class="panel">
       <h3>Import</h3>
       <p class="note">
-        An exported JSON document replaces the settings and the channel list; a channel keeps its passphrase when the document has none for it.
-        <code>KEY=value</code> lines change only those settings. Keys set by the environment keep their value.
+        An export replaces the stored {{ owned.join(", ") }} and sets the audio matrices of the channels it names. Everything else is skipped
+        and listed as a warning, also the channels and host settings of an export from 1.5.1-lm.3 or earlier. Keys set by the environment keep their value.
       </p>
       <input type="file" accept="application/json,.json,.env,text/plain" aria-label="Open an exported file" @change="onFile" />
-      <textarea v-model="importDraft.text" aria-label="Exported JSON or KEY=value lines" placeholder='{"WEB_PORT": 8120, "channels": [...]} or LOG_LEVEL=debug' style="margin-top: 0.5rem"></textarea>
+      <textarea v-model="importDraft.text" aria-label="Exported JSON or KEY=value lines" placeholder='{"settings": {"DECODER": "cpu"}, "channel_state": {}} or LOG_LEVEL=debug' style="margin-top: 0.5rem"></textarea>
       <div class="actions">
         <span class="msg" :class="importMsg.kind" style="margin: 0">{{ importMsg.text }}</span>
         <span class="spacer"></span>

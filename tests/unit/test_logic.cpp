@@ -25,6 +25,10 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
+#include <sstream>
+
+#include <unistd.h>
 
 using namespace srtgw;
 
@@ -76,7 +80,6 @@ TEST_CASE("GPU_FLOWS and GPU_FLOWS_HOST: defaults, values, export")
     CHECK_THROWS_AS(loadFromSources({}, "", {{"GPU_FLOWS_HOST", "never"}}), ConfigError);
     CHECK(isRestartKey("GPU_FLOWS"));
     CHECK(isRestartKey("GPU_FLOWS_HOST"));
-    CHECK(configToEnv(set.config).find("GPU_FLOWS=off\nGPU_FLOWS_HOST=always\n") != std::string::npos);
     CHECK(configToJson(set, false).find("\"GPU_FLOWS_HOST\":\"always\"") != std::string::npos);
 }
 
@@ -287,7 +290,6 @@ TEST_CASE("WIDGET_FRAME_ANCESTORS defaults to 'self', is kept on save and must b
     CHECK(set.config.widgetFrameAncestors == "'self' https://designer.example");
     std::string error;
     CHECK(json::fieldString(json::parse(configToJson(set, false), &error), "WIDGET_FRAME_ANCESTORS") == "'self' https://designer.example");
-    CHECK(configToEnv(set.config).find("WIDGET_FRAME_ANCESTORS='self' https://designer.example\n") != std::string::npos);
     CHECK_THROWS_AS(loadFromSources({}, "[]", {{"WIDGET_FRAME_ANCESTORS", "'self'; script-src *"}}), ConfigError);
     CHECK_THROWS_AS(loadFromSources({}, "[]", {{"WIDGET_FRAME_ANCESTORS", "https://a.example, https://b.example"}}), ConfigError);
 
@@ -1729,139 +1731,7 @@ std::string channelsOf(ConfigStore const& store)
     return out;
 }
 
-// An export without `origin` (an imported default is a file value afterwards).
-std::string withoutOrigin(std::string const& text)
-{
-    std::string error;
-    auto root = json::parse(text, &error);
-    root.get<picojson::object>().erase("origin");
-    return root.serialize();
-}
-
-std::string channelText(std::string const& id, int port, int latency)
-{
-    return "{\"direction\":\"ingest\",\"enabled\":true,\"id\":\"" + id + "\",\"label\":\"" + id + "\",\"srt\":{\"latency_ms\":" +
-           std::to_string(latency) + ",\"local_port\":" + std::to_string(port) + ",\"mode\":\"listener\"}}";
-}
 } // namespace
-
-// 1.5.1-lm.2 segfaulted on its own export (importJson walked a JSON array that was already freed).
-TEST_CASE("import: the gateway's own export imports back as a clean no-op")
-{
-    auto store = importStore();
-    auto const before = channelsOf(store);
-    REQUIRE(store.config().channels.size() == 1);
-    REQUIRE(store.config().channels[0].audioOutputs.size() == 1);
-    REQUIRE(store.config().channels[0].egress.audioTracks.size() == 8);
-    auto const exported = configToJson(store.snapshot(), false);
-    CHECK(exported.find("correct horse battery") == std::string::npos);
-    store.importJson(exported);
-    CHECK(channelsOf(store) == before);
-    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
-    CHECK(store.config().channels[0].backup.endpoint.passphrase == "backup horse battery");
-    CHECK(store.config().peerUrlHost == "srt.example.net");
-    CHECK(exported.find("\"SRT_PEER_URL_HOST\":\"srt.example.net\"") != std::string::npos);
-    CHECK(configToEnv(store.config()).find("SRT_PEER_URL_HOST=srt.example.net\n") != std::string::npos);
-    CHECK_FALSE(store.snapshot().restartRequired);
-    CHECK(withoutOrigin(configToJson(store.snapshot(), false)) == withoutOrigin(exported));
-    // And again, with the secrets in it.
-    store.importJson(configToJson(store.snapshot(), true));
-    CHECK(channelsOf(store) == before);
-    CHECK_FALSE(store.snapshot().restartRequired);
-}
-
-TEST_CASE("import: a changed channel, channels added and removed, a changed global")
-{
-    auto store = importStore();
-    std::string error;
-    auto root = json::parse(configToJson(store.snapshot(), false), &error);
-    REQUIRE(error.empty());
-    auto& channels = root.get<picojson::object>()["channels"].get<picojson::array>();
-    REQUIRE(channels.size() == 1);
-    channels[0].get<picojson::object>()["srt"].get<picojson::object>()["latency_ms"] = picojson::value(250.0);
-    channels[0].get<picojson::object>()["label"] = picojson::value(std::string("camera 1"));
-    for (int i = 2; i <= 4; ++i)
-    {
-        channels.push_back(json::parse(channelText("srt-" + std::to_string(i), 9000 + i, 120), &error));
-    }
-    store.importJson(picojson::value(root).serialize());
-    auto config = store.config();
-    REQUIRE(config.channels.size() == 4);
-    CHECK(config.channels[0].srt.latencyMs == 250);
-    CHECK(config.channels[0].label == "camera 1");
-    CHECK(config.channels[0].srt.passphrase == "correct horse battery");
-    CHECK(config.channels[3].id == "srt-4");
-    CHECK(config.channels[3].srt.localPort == 9004);
-    // Channels apply live (the supervisor restarts only the changed ones): no restart needed.
-    CHECK_FALSE(store.snapshot().restartRequired);
-
-    // Remove two, keep srt-1 and srt-3.
-    channels.erase(channels.begin() + 3);
-    channels.erase(channels.begin() + 1);
-    store.importJson(picojson::value(root).serialize());
-    config = store.config();
-    REQUIRE(config.channels.size() == 2);
-    CHECK(config.channels[0].id == "srt-1");
-    CHECK(config.channels[1].id == "srt-3");
-    CHECK_FALSE(store.snapshot().restartRequired);
-
-    // Without any channel.
-    channels.clear();
-    store.importJson(picojson::value(root).serialize());
-    CHECK(store.config().channels.empty());
-    CHECK_FALSE(store.snapshot().restartRequired);
-
-    // A changed global that needs a restart does flag it; LOG_LEVEL alone does not.
-    root.get<picojson::object>()["LOG_LEVEL"] = picojson::value(std::string("debug"));
-    store.importJson(picojson::value(root).serialize());
-    CHECK(store.config().logLevel == "debug");
-    CHECK_FALSE(store.snapshot().restartRequired);
-    // SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS are read on every use: no restart either.
-    root.get<picojson::object>()["SRT_PEER_URL_HOST"] = picojson::value(std::string("edge.example.net"));
-    root.get<picojson::object>()["WIDGET_FRAME_ANCESTORS"] = picojson::value(std::string("'self' https://designer.example"));
-    store.importJson(picojson::value(root).serialize());
-    CHECK(store.config().peerUrlHost == "edge.example.net");
-    CHECK(store.config().widgetFrameAncestors == "'self' https://designer.example");
-    CHECK_FALSE(store.snapshot().restartRequired);
-    store.replaceGlobals({{"SRT_PEER_URL_HOST", "other.example.net"}, {"WIDGET_FRAME_ANCESTORS", "'none'"}});
-    CHECK_FALSE(store.snapshot().restartRequired);
-    CHECK_FALSE(isRestartKey("LOG_LEVEL"));
-    CHECK_FALSE(isRestartKey("SRT_PEER_URL_HOST"));
-    CHECK_FALSE(isRestartKey("WIDGET_FRAME_ANCESTORS"));
-    CHECK(isRestartKey("NMOS_PORT"));
-    CHECK(isRestartKey("WEB_PORT"));
-    root.get<picojson::object>()["NMOS_PORT"] = picojson::value(19011.0);
-    store.importJson(picojson::value(root).serialize());
-    CHECK(store.config().nmosPort == 19011);
-    CHECK(store.snapshot().restartRequired);
-}
-
-TEST_CASE("import: a rejected import changes nothing; null and odd values do not crash")
-{
-    auto store = importStore();
-    auto const before = channelsOf(store);
-    CHECK_THROWS_AS(store.importJson("[1,2]"), ConfigError);
-    CHECK_THROWS_AS(store.importJson("{\"channels\":[" + channelText("a", 9001, 120) + "," + channelText("a", 9002, 120) + "]}"), ConfigError);
-    CHECK_THROWS_AS(store.importJson("{\"DECODER\":\"gpu\"}"), ConfigError);
-    CHECK(channelsOf(store) == before);
-    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
-    CHECK_FALSE(store.snapshot().restartRequired);
-
-    // A key that is there but null reads as absent, everywhere a sub-object is read.
-    store.importJson("{\"channels\":[{\"id\":\"srt-1\",\"direction\":\"ingest\",\"srt\":{\"local_port\":9000,\"mode\":\"listener\",\"passphrase\":null},"
-                     "\"backup\":{\"endpoint\":null},\"program\":null,\"target\":null,\"egress\":null,\"av\":null}]}");
-    REQUIRE(store.config().channels.size() == 1);
-    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
-    CHECK(store.config().channels[0].backup.endpoint.passphrase == "backup horse battery");
-    store.importJson("{\"channels\":[{\"id\":\"srt-1\",\"direction\":\"ingest\",\"srt\":null,\"backup\":null}]}");
-    CHECK(store.config().channels.size() == 1);
-    CHECK_THROWS_AS(store.importJson("{\"channels\":{}}"), ConfigError);
-    CHECK(store.config().channels.size() == 1);
-    store.importJson("{\"channels\":null}");
-    CHECK(store.config().channels.empty());
-    auto const channel = channelFromJson("{\"id\":\"x\",\"srt\":null,\"backup\":{\"endpoint\":null},\"program\":null,\"target\":null,\"egress\":null}", nullptr);
-    CHECK(channel.id == "x");
-}
 
 TEST_CASE("PUT of a channel and of the settings: the same document twice is a no-op")
 {
@@ -1875,43 +1745,6 @@ TEST_CASE("PUT of a channel and of the settings: the same document twice is a no
     store.replaceGlobals({{"HOST_ID", "livemixer-dev"}, {"LOG_LEVEL", "info"}});
     CHECK(channelsOf(store) == before);
     CHECK_FALSE(store.snapshot().restartRequired);
-}
-
-TEST_CASE("import: an internet-exposed channel imports from the gateway's own export (no secrets)")
-{
-    ConfigStore store(loadFromSources({},
-        "[{\"id\":\"pub\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\",\"local_port\":9001,\"exposure\":\"internet\","
-        "\"passphrase\":\"correct horse battery\",\"accepted_streamids\":[\"cam1\"]},"
-        "\"backup\":{\"enabled\":true,\"endpoint\":{\"mode\":\"listener\",\"local_port\":9002,\"exposure\":\"internet\","
-        "\"passphrase\":\"backup horse battery\",\"accepted_streamids\":[\"cam1b\"]}}}]",
-        {{"SRT_PORT_RANGE", "9000-9099"}}));
-    auto const before = channelsOf(store);
-    auto const exported = configToJson(store.snapshot(), false);
-    CHECK(exported.find("horse") == std::string::npos);
-    store.importJson(exported);
-    CHECK(channelsOf(store) == before);
-    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
-    CHECK(store.config().channels[0].backup.endpoint.passphrase == "backup horse battery");
-    CHECK_FALSE(store.snapshot().restartRequired);
-
-    // A channel document without srt or backup at all keeps them too.
-    store.importJson("{\"SRT_PORT_RANGE\":\"9000-9099\",\"channels\":[{\"id\":\"pub\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\","
-                     "\"local_port\":9001,\"exposure\":\"internet\",\"accepted_streamids\":[\"cam1\"]}}]}");
-    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
-    CHECK(store.config().channels[0].backup.endpoint.passphrase == "backup horse battery");
-    CHECK_FALSE(store.config().channels[0].backup.enabled);
-    auto const current = channelsOf(store);
-
-    // An explicit empty passphrase clears it, and that is rejected for an internet channel: nothing changes.
-    CHECK_THROWS_AS(store.importJson("{\"channels\":[{\"id\":\"pub\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\",\"local_port\":9001,"
-                                     "\"exposure\":\"internet\",\"accepted_streamids\":[\"cam1\"],\"passphrase\":\"\"}}]}"),
-        ConfigError);
-    CHECK(store.config().channels[0].srt.passphrase == "correct horse battery");
-    // A new internet channel without a passphrase is still rejected.
-    CHECK_THROWS_AS(store.importJson("{\"SRT_PORT_RANGE\":\"9000-9099\",\"channels\":[{\"id\":\"new\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\","
-                                     "\"local_port\":9003,\"exposure\":\"internet\",\"accepted_streamids\":[\"x\"]}}]}"),
-        ConfigError);
-    CHECK(channelsOf(store) == current);
 }
 
 TEST_CASE("null in a channel document: passphrase null keeps it, a null sub-object does not crash, other nulls keep their meaning")
@@ -1992,60 +1825,6 @@ TEST_CASE("LOG_LEVEL is stored as the gateway takes it: lower case, the environm
     CHECK(pinned.config().logLevel == "error");
 }
 
-TEST_CASE("import: kept passphrases do not change how a channel document is read (an egress without srt)")
-{
-    auto const egress = std::string("{\"id\":\"out\",\"direction\":\"egress\",\"srt\":{\"mode\":\"caller\",\"remote_host\":\"10.1.1.1\",\"remote_port\":9000");
-    ConfigStore withPassphrase(loadFromSources({}, "[" + egress + ",\"passphrase\":\"correct horse battery\"}}]", {}));
-    ConfigStore without(loadFromSources({}, "[" + egress + "}}]", {}));
-    // Without srt an egress is a caller (the egress defaults), which needs a far end: rejected either way.
-    // (1.5.1-lm.3's first fix wrote {"srt":{"passphrase":…}} into the document, so the channel with a
-    // passphrase became a listener on port 0 and was accepted.)
-    auto const document = std::string("{\"channels\":[{\"id\":\"out\",\"direction\":\"egress\"}]}");
-    CHECK_THROWS_AS(withPassphrase.importJson(document), ConfigError);
-    CHECK_THROWS_AS(without.importJson(document), ConfigError);
-    CHECK(withPassphrase.config().channels[0].srt.passphrase == "correct horse battery");
-    // With its far end, both read the same channel; only the kept passphrase differs.
-    auto const full = std::string("{\"channels\":[{\"id\":\"out\",\"direction\":\"egress\",\"srt\":{\"mode\":\"caller\",\"remote_host\":\"10.2.2.2\",\"remote_port\":9001}}]}");
-    withPassphrase.importJson(full);
-    without.importJson(full);
-    auto a = withPassphrase.config().channels.at(0);
-    auto const b = without.config().channels.at(0);
-    CHECK(a.srt.mode == "caller");
-    CHECK(a.srt.localPort == 0);
-    CHECK(a.srt.passphrase == "correct horse battery");
-    CHECK(b.srt.passphrase.empty());
-    a.srt.passphrase.clear();
-    CHECK(channelToJson(a, true) == channelToJson(b, true));
-    // No backup in the document: none is made up for the kept backup passphrase either.
-    auto store = importStore();
-    store.importJson("{\"SRT_PORT_RANGE\":\"9000-9099\",\"channels\":[{\"id\":\"srt-1\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\",\"local_port\":9000}}]}");
-    auto const channel = store.config().channels.at(0);
-    CHECK(channel.backup.endpoint.passphrase == "backup horse battery");
-    CHECK(channel.backup.endpoint.localPort == defaultIngest("x", 0).backup.endpoint.localPort);
-}
-
-TEST_CASE("import: a channel with a passphrase that is not in the import is a warning in the answer")
-{
-    auto store = importStore();
-    std::string error;
-    auto root = json::parse(configToJson(store.snapshot(), false), &error);
-    auto& channels = root.get<picojson::object>()["channels"].get<picojson::array>();
-    CHECK(store.importJson(picojson::value(root).serialize()).empty());
-    // The id changed: the passphrase cannot follow it.
-    channels[0].get<picojson::object>()["id"] = picojson::value(std::string("srt-renamed"));
-    auto const warnings = store.importJson(picojson::value(root).serialize());
-    REQUIRE(warnings.size() == 1);
-    CHECK(warnings[0].find("srt-1") != std::string::npos);
-    CHECK(warnings[0].find("horse") == std::string::npos);
-    CHECK(store.config().channels.at(0).srt.passphrase.empty());
-    auto const answer = json::parse(importAnswer(store.snapshot(), warnings), &error);
-    REQUIRE(error.empty());
-    CHECK(json::fieldStringList(answer, "warnings") == warnings);
-    CHECK_FALSE(json::has(json::parse(importAnswer(store.snapshot(), {}), &error), "warnings"));
-    // Nothing to keep any more: no warning.
-    CHECK(store.importJson("{\"channels\":[]}").empty());
-}
-
 TEST_CASE("a reset re-derives the settings derived from it and leaves the config file")
 {
     auto const path = std::filesystem::temp_directory_path() / "srtgw-reset-test.json";
@@ -2085,6 +1864,7 @@ TEST_CASE("a reset re-derives the settings derived from it and leaves the config
     CHECK(channelsJson == "[]");
     // ... and a start from that file gives the same configuration.
     auto restarted = loadFromSources(fileValues, channelsJson, {{"WEB_PORT", "8300"}});
+    restarted.config.configFile = path.string();
     restarted.restartRequired = store.snapshot().restartRequired;
     CHECK(configToJson(restarted, false) == configToJson(store.snapshot(), false));
 
@@ -2101,12 +1881,13 @@ TEST_CASE("a reset re-derives the settings derived from it and leaves the config
         CHECK_MESSAGE(json::has(exported, key), key);
     }
     CHECK(json::has(json::parse(exportBefore, &error), "NMOS_QUERY_ADDRESS"));
-    // An import of that export marks what it carries as set, as before (an import replaces the settings).
-    store.importJson(configToJson(store.snapshot(), false));
+    // Since 1.5.1-lm.4 an import of that full document takes only the owned settings, also with a
+    // config file: the file's other settings stay as they are, none is added.
+    auto const warnings = store.importJson(configToJson(store.snapshot(), false));
+    CHECK_FALSE(warnings.empty());
     fileValues.clear();
     readConfigFile(path.string(), &fileValues, &channelsJson);
-    CHECK(fileValues.count("NMOS_QUERY_ADDRESS") == 1);
-    CHECK(fileValues.count("HOST_ID") == 1);
+    CHECK(fileValues == std::map<std::string, std::string>{{"DECODER", "cpu"}, {"NMOS_REGISTRY_ADDRESS", "10.0.0.6"}});
     // The environment's value stays out of the file (it wins anyway).
     CHECK(fileValues.count("WEB_PORT") == 0);
     std::filesystem::remove(path);
@@ -2129,4 +1910,327 @@ TEST_CASE("a null id or srt is no id or srt")
     store.upsertChannel(channelDocumentFor("{\"id\":null,\"label\":\"camera\"}", "srt-1"));
     REQUIRE(store.config().channels.size() == 1);
     CHECK(store.config().channels[0].label == "camera");
+}
+
+// ---- 1.5.1-lm.4: the settings the gateway owns (settings.json), its channel state, export and import ----
+
+namespace
+{
+// A fresh STATE_DIR.
+std::filesystem::path freshStateDir(std::string const& name)
+{
+    static int counter = 0;
+    auto const dir = std::filesystem::temp_directory_path() / ("srtgw-" + name + "-" + std::to_string(::getpid()) + "-" + std::to_string(counter++));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    return dir;
+}
+
+std::string const kSeedChannels =
+    "[{\"direction\":\"ingest\",\"id\":\"srt-1\",\"label\":\"srt-1\","
+    "\"srt\":{\"latency_ms\":120,\"local_port\":9000,\"mode\":\"listener\",\"passphrase\":\"correct horse battery\"},"
+    "\"target\":{\"height\":1080,\"rate\":\"50\",\"scan\":\"progressive\",\"width\":1920}},"
+    "{\"direction\":\"egress\",\"id\":\"out-1\",\"srt\":{\"mode\":\"caller\",\"remote_host\":\"10.1.1.1\",\"remote_port\":9100}}]";
+
+// The environment the stack gives a gateway: no config file, the channels as SRTGW_CHANNELS_JSON.
+std::map<std::string, std::string> stackEnv(std::filesystem::path const& stateDir, std::map<std::string, std::string> extra = {})
+{
+    std::map<std::string, std::string> env = {{"STATE_DIR", stateDir.string()}, {"WEB_PORT", "18112"}, {"NMOS_PORT", "18115"},
+        {"NMOS_HOST_ADDRESS", "10.1.2.3"}, {"SRT_PORT_RANGE", "9000-9099"}, {"NMOS_SEED", "seed-a"}, {"SRTGW_CHANNELS_JSON", kSeedChannels}};
+    for (auto const& item : extra)
+    {
+        env[item.first] = item.second;
+    }
+    return env;
+}
+
+std::string fileText(std::filesystem::path const& path)
+{
+    std::ifstream in(path);
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    return buffer.str();
+}
+
+picojson::value parsed(std::string const& text)
+{
+    std::string error;
+    auto value = json::parse(text, &error);
+    REQUIRE(error.empty());
+    return value;
+}
+
+std::string const kMatrix =
+    "{\"id\":\"srt-1\",\"audio_outputs\":[{\"channels\":2,\"preset\":\"custom\",\"routes\":[[{\"track\":0,\"channel\":1,\"gain_db\":-3}],[{\"track\":0,\"channel\":0}]]}]}";
+
+bool hasWarning(std::vector<std::string> const& warnings, std::string const& part)
+{
+    return std::any_of(warnings.begin(), warnings.end(), [&](std::string const& w) { return w.find(part) != std::string::npos; });
+}
+} // namespace
+
+TEST_CASE("owned settings: the list, PUT stores them in STATE_DIR/settings.json and they survive a restart")
+{
+    CHECK(ownedKeys() == std::vector<std::string>{"DECODER", "ENCODER", "LOG_LEVEL"});
+    auto const dir = freshStateDir("restart");
+    auto const env = stackEnv(dir);
+    {
+        ConfigStore store(loadConfig(env));
+        CHECK(store.config().decoder == "auto");
+        CHECK(store.snapshot().origin.at("DECODER") == ValueOrigin::Default);
+        CHECK_FALSE(std::filesystem::exists(dir / "settings.json"));
+        store.putSettings(parsed("{\"DECODER\":\"cpu\",\"LOG_LEVEL\":\"debug\"}"));
+        CHECK(store.config().decoder == "cpu");
+        CHECK(store.snapshot().restartRequired);
+    }
+    // Only the stored owned settings, no channel, no default, no environment value.
+    CHECK(parsed(fileText(dir / "settings.json")).serialize() == "{\"DECODER\":\"cpu\",\"LOG_LEVEL\":\"debug\"}");
+    CHECK_FALSE(std::filesystem::exists(dir / "settings.json.tmp"));
+    // "A restart": a new store from the same STATE_DIR and environment.
+    ConfigStore restarted(loadConfig(env));
+    auto const snapshot = restarted.snapshot();
+    CHECK(snapshot.config.decoder == "cpu");
+    CHECK(snapshot.config.logLevel == "debug");
+    CHECK(snapshot.config.encoder == "auto");
+    CHECK(snapshot.origin.at("DECODER") == ValueOrigin::File);
+    CHECK_FALSE(snapshot.restartRequired);
+    CHECK(snapshot.config.channels.size() == 2);
+    CHECK(snapshot.config.settingsFile == (dir / "settings.json").string());
+    auto const answer = parsed(configToJson(snapshot, false));
+    CHECK(json::fieldStringList(answer, "owned") == ownedKeys());
+    CHECK(json::fieldString(json::fieldValue(answer, "origin"), "DECODER") == "file");
+    CHECK(json::fieldString(answer, "settings_file") == (dir / "settings.json").string());
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("owned settings: the environment wins, is shown as env and is never written")
+{
+    auto const dir = freshStateDir("env");
+    {
+        // A settings file from before the environment pinned DECODER.
+        std::ofstream(dir / "settings.json") << "{\"DECODER\":\"cpu\",\"ENCODER\":\"cpu\",\"WEB_PORT\":9999}";
+    }
+    ConfigStore store(loadConfig(stackEnv(dir, {{"DECODER", "nvdec"}})));
+    auto snapshot = store.snapshot();
+    CHECK(snapshot.config.decoder == "nvdec");
+    CHECK(snapshot.origin.at("DECODER") == ValueOrigin::Env);
+    CHECK(snapshot.config.encoder == "cpu");
+    // A key that is not owned is not read from the settings file.
+    CHECK(snapshot.config.webPort == 18112);
+    // A PUT of the pinned key is refused, field by field, and changes nothing.
+    try
+    {
+        store.putSettings(parsed("{\"DECODER\":\"cpu\",\"LOG_LEVEL\":\"warn\"}"));
+        FAIL("expected a SettingsError");
+    }
+    catch (SettingsError const& ex)
+    {
+        CHECK(ex.fields.size() == 1);
+        CHECK(ex.fields.count("DECODER") == 1);
+    }
+    CHECK(store.config().logLevel == "info");
+    store.putSettings(parsed("{\"LOG_LEVEL\":\"warn\"}"));
+    CHECK(store.config().decoder == "nvdec");
+    auto const file = parsed(fileText(dir / "settings.json"));
+    CHECK_FALSE(json::has(file, "DECODER"));
+    CHECK_FALSE(json::has(file, "WEB_PORT"));
+    CHECK(json::fieldString(file, "ENCODER") == "cpu");
+    CHECK(json::fieldString(file, "LOG_LEVEL") == "warn");
+    // Without a config file, a setting the gateway does not own is refused (it would not survive a restart).
+    CHECK_THROWS_AS(store.putSettings(parsed("{\"NMOS_REGISTRY_ADDRESS\":\"10.0.0.5\"}")), SettingsError);
+    CHECK_THROWS_AS(store.putSettings(parsed("{\"WIDGET_FRAME_ANCESTORS\":null}")), SettingsError);
+    CHECK(store.config().nmosRegistryAddress.empty());
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("owned settings: null resets a key and removes it from the file")
+{
+    auto const dir = freshStateDir("reset");
+    auto const env = stackEnv(dir);
+    ConfigStore store(loadConfig(env));
+    store.putSettings(parsed("{\"DECODER\":\"cpu\",\"ENCODER\":\"cpu\"}"));
+    store.putSettings(parsed("{\"DECODER\":null}"));
+    CHECK(store.config().decoder == "auto");
+    CHECK(store.snapshot().origin.at("DECODER") == ValueOrigin::Default);
+    CHECK(parsed(fileText(dir / "settings.json")).serialize() == "{\"ENCODER\":\"cpu\"}");
+    ConfigStore restarted(loadConfig(env));
+    CHECK(restarted.config().decoder == "auto");
+    CHECK(restarted.config().encoder == "cpu");
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("channel state: the matrix is stored per channel id, survives a restart and yields to a document that sets the audio")
+{
+    auto const dir = freshStateDir("matrix");
+    auto const env = stackEnv(dir);
+    {
+        ConfigStore store(loadConfig(env));
+        auto const channel = store.setChannelAudio(kMatrix);
+        CHECK(channel.audioOutputs.at(0).channels == 2);
+        // The orchestrator's PUT of the channel without audio keeps the matrix.
+        store.upsertChannel("{\"id\":\"srt-1\",\"srt\":{\"latency_ms\":200}}");
+        CHECK(store.config().channels[0].audioOutputs.at(0).channels == 2);
+        CHECK(store.snapshot().channelState.count("srt-1") == 1);
+    }
+    auto const stateFile = parsed(fileText(dir / "channel-state.json"));
+    CHECK(json::has(json::fieldValue(json::fieldValue(stateFile, "channel_state"), "srt-1"), "audio_outputs"));
+    CHECK(fileText(dir / "channel-state.json").find("horse") == std::string::npos);
+    // After a restart the seeded channel gets its matrix back.
+    {
+        ConfigStore store(loadConfig(env));
+        auto const channel = store.config().channels.at(0);
+        REQUIRE(channel.audioOutputs.size() == 1);
+        CHECK(channel.audioOutputs[0].channels == 2);
+        CHECK(channel.audioOutputs[0].routes[0][0].gainDb == doctest::Approx(-3.0));
+        // A channel document that sets the audio itself wins and drops the stored matrix.
+        store.upsertChannel("{\"id\":\"srt-1\",\"audio_preset\":\"sequential\"}");
+        CHECK(store.snapshot().channelState.count("srt-1") == 0);
+        // DELETE drops a channel's state too.
+        store.setChannelAudio(kMatrix);
+        CHECK(store.removeChannel("srt-1"));
+        CHECK(store.snapshot().channelState.empty());
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("export: only the owned settings and the channel state, no channels, secrets or host values")
+{
+    auto const dir = freshStateDir("export");
+    ConfigStore store(loadConfig(stackEnv(dir, {{"LOG_LEVEL", "debug"}})));
+    store.putSettings(parsed("{\"DECODER\":\"cpu\"}"));
+    store.setChannelAudio(kMatrix);
+    auto const text = exportJson(store.snapshot());
+    auto const exported = parsed(text);
+    std::set<std::string> keys;
+    for (auto const& item : exported.get<picojson::object>())
+    {
+        keys.insert(item.first);
+    }
+    CHECK(keys == std::set<std::string>{"format", "version", "settings", "channel_state"});
+    CHECK(json::fieldInt(exported, "version", 0) == 2);
+    // LOG_LEVEL comes from the environment: not exported. Nothing of the host either.
+    CHECK(json::fieldValue(exported, "settings").serialize() == "{\"DECODER\":\"cpu\"}");
+    for (auto const* hostValue : {"horse", "10.1.2.3", "18112", "seed-a", "9000-9099", "remote_host", "srt\""})
+    {
+        CHECK_MESSAGE(text.find(hostValue) == std::string::npos, hostValue);
+    }
+    auto const state = json::fieldValue(exported, "channel_state");
+    CHECK(json::objectPtr(state)->size() == 1);
+    auto const srt1 = json::fieldValue(state, "srt-1");
+    CHECK(json::objectPtr(srt1)->size() == 1);
+    CHECK(exportEnv(store.snapshot()) == "DECODER=cpu\n");
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("import: an lm.3 full export applies only the owned settings, leaves the channels untouched and warns")
+{
+    auto const dir = freshStateDir("import-lm3");
+    ConfigStore store(loadConfig(stackEnv(dir)));
+    auto const before = channelsOf(store);
+    auto const hostBefore = store.config().hostAddress;
+    // An lm.3 export from another host: every setting, origin, channels (other ids, no passphrases).
+    auto lm3 = parsed(configToJson(loadFromSources({{"DECODER", "cpu"}, {"HOST_ID", "other-host"}, {"NMOS_REGISTRY_ADDRESS", "10.9.0.1"}},
+                                       "[{\"id\":\"cam-9\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\",\"local_port\":9050}}]",
+                                       {{"NMOS_HOST_ADDRESS", "10.9.9.9"}, {"WEB_PORT", "8120"}, {"LOG_LEVEL", "debug"}}),
+        false));
+    REQUIRE(json::has(lm3, "channels"));
+    REQUIRE(json::has(lm3, "origin"));
+    // lm.3 marked every setting an import carried as `file`: a default there is not taken as set.
+    lm3.get<picojson::object>()["origin"].get<picojson::object>()["ENCODER"] = picojson::value(std::string("file"));
+    auto const warnings = store.importJson(lm3.serialize());
+    auto const config = store.config();
+    CHECK(config.decoder == "cpu");
+    // LOG_LEVEL was the exporting gateway's environment: not taken (here it is the default).
+    CHECK(config.logLevel == "info");
+    CHECK(channelsOf(store) == before);
+    CHECK(config.channels.at(0).srt.passphrase == "correct horse battery");
+    CHECK(config.hostAddress == hostBefore);
+    CHECK(config.nmosRegistryAddress.empty());
+    CHECK(config.webPort == 18112);
+    CHECK(config.nmosSeed == "seed-a");
+    CHECK(store.snapshot().restartRequired);
+    CHECK(hasWarning(warnings, "channels: not imported"));
+    CHECK(hasWarning(warnings, "NMOS_HOST_ADDRESS"));
+    CHECK(hasWarning(warnings, "HOST_ID"));
+    CHECK(hasWarning(warnings, "exporting gateway's environment: LOG_LEVEL"));
+    CHECK(parsed(fileText(dir / "settings.json")).serialize() == "{\"DECODER\":\"cpu\"}");
+    // The lm.1–lm.3 shapes do not crash it either: null channels, a hand-written document, KEY=value lines.
+    CHECK_NOTHROW(store.importJson("{\"channels\":null,\"DECODER\":null}"));
+    CHECK(store.config().decoder == "auto");
+    CHECK(hasWarning(store.importEnv("ENCODER=cpu\nWEB_PORT=1\n"), "WEB_PORT"));
+    CHECK(store.config().encoder == "cpu");
+    CHECK(store.config().webPort == 18112);
+    CHECK_THROWS_AS(store.importJson("[1,2]"), ConfigError);
+    CHECK_THROWS_AS(store.importJson("{\"settings\":{\"DECODER\":\"gpu\"}}"), ConfigError);
+    CHECK(store.config().encoder == "cpu");
+    CHECK(channelsOf(store) == before);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("import: the new export round-trips as a no-op, also on a restarted gateway")
+{
+    auto const dir = freshStateDir("import-roundtrip");
+    auto const env = stackEnv(dir);
+    {
+        ConfigStore store(loadConfig(env));
+        store.putSettings(parsed("{\"DECODER\":\"cpu\",\"LOG_LEVEL\":\"warn\"}"));
+        store.setChannelAudio(kMatrix);
+        store.setChannelAudio("{\"id\":\"out-1\",\"egress\":{\"audio_tracks\":[{\"codec\":\"aac\",\"layout\":\"stereo\",\"channels\":[3,4]}]}}");
+    }
+    ConfigStore store(loadConfig(env));
+    auto const before = channelsOf(store);
+    auto const exported = exportJson(store.snapshot());
+    auto const settingsBefore = fileText(dir / "settings.json");
+    auto const stateBefore = fileText(dir / "channel-state.json");
+    auto const warnings = store.importJson(exported);
+    CHECK(warnings.empty());
+    CHECK_FALSE(store.snapshot().restartRequired);
+    CHECK(channelsOf(store) == before);
+    CHECK(exportJson(store.snapshot()) == exported);
+    CHECK(fileText(dir / "settings.json") == settingsBefore);
+    CHECK(fileText(dir / "channel-state.json") == stateBefore);
+
+    // On another gateway (fresh state, defaults) the same export sets the settings and the matrices,
+    // and only those; a channel that is not there yet gets its matrix when it is created.
+    auto const other = freshStateDir("import-other");
+    ConfigStore fresh(loadConfig(stackEnv(other, {{"SRTGW_CHANNELS_JSON", "[]"}})));
+    auto const answer = fresh.importJson(exported);
+    CHECK(fresh.config().decoder == "cpu");
+    CHECK(fresh.config().logLevel == "warn");
+    CHECK(fresh.config().channels.empty());
+    CHECK(hasWarning(answer, "applies when the channel is created"));
+    fresh.upsertChannel("{\"id\":\"srt-1\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\",\"local_port\":9000}}");
+    CHECK(fresh.config().channels.at(0).audioOutputs.at(0).channels == 2);
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(other);
+}
+
+TEST_CASE("SRTGW_CONFIG_FILE: one file with every setting, the channels and their state; PUT takes any setting")
+{
+    auto const dir = freshStateDir("config-file");
+    auto const path = dir / "gateway.json";
+    {
+        std::ofstream(path) << "{\"NMOS_REGISTRY_ADDRESS\":\"10.0.0.5\",\"channels\":" << kSeedChannels << "}";
+    }
+    std::map<std::string, std::string> env = {{"SRTGW_CONFIG_FILE", path.string()}, {"STATE_DIR", (dir / "state").string()}, {"NMOS_HOST_ADDRESS", "10.1.2.3"}};
+    {
+        ConfigStore store(loadConfig(env));
+        CHECK(store.config().channels.size() == 2);
+        store.putSettings(parsed("{\"DECODER\":\"cpu\",\"NMOS_REGISTRY_PORT\":\"4000\"}"));
+        store.setChannelAudio(kMatrix);
+        CHECK_THROWS_AS(store.putSettings(parsed("{\"NMOS_HOST_ADDRESS\":\"10.4.4.4\"}")), SettingsError);
+    }
+    // Nothing in STATE_DIR; the file holds all of it.
+    CHECK_FALSE(std::filesystem::exists(dir / "state"));
+    ConfigStore store(loadConfig(env));
+    CHECK(store.config().decoder == "cpu");
+    CHECK(store.config().nmosRegistryPort == 4000);
+    CHECK(store.config().channels.at(0).audioOutputs.at(0).channels == 2);
+    CHECK(store.config().channels.at(0).srt.passphrase == "correct horse battery");
+    CHECK(store.snapshot().channelState.count("srt-1") == 1);
+    // The export is the same as without a config file: owned settings and channel state.
+    auto const exported = parsed(exportJson(store.snapshot()));
+    CHECK(json::fieldValue(exported, "settings").serialize() == "{\"DECODER\":\"cpu\"}");
+    CHECK(exportJson(store.snapshot()).find("NMOS_REGISTRY") == std::string::npos);
+    std::filesystem::remove_all(dir);
 }

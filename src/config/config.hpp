@@ -165,7 +165,12 @@ struct Config
     std::string stateDir = "/config";
     int shutdownTimeoutS = 10;
     bool cleanupOnExit = false;
+    // SRTGW_CONFIG_FILE (standalone): one file with the settings, the channels and their audio.
     std::string configFile;
+    // Without a config file: the settings the gateway owns (STATE_DIR/settings.json) and the audio
+    // matrices set through PUT /api/v1/channels/:id/matrix (STATE_DIR/channel-state.json).
+    std::string settingsFile;
+    std::string channelStateFile;
     std::vector<ChannelConfig> channels;
 };
 
@@ -183,19 +188,46 @@ struct LoadedConfig
     bool restartRequired = false;
     // The environment loadFromSources was given (without SRTGW_CHANNELS_JSON), so a reload keeps its precedence.
     std::map<std::string, std::string> env;
+    // Per channel id, the audio the gateway's own matrix set (a partial channel document:
+    // {"audio_outputs": [...]} for an ingest, {"egress": {"audio_tracks": [...]}} for an egress).
+    // Kept for ids that have no channel yet: it applies when the channel is created.
+    std::map<std::string, std::string> channelState;
+};
+
+// A rejected PUT /api/v1/config: why, per setting.
+struct SettingsError : ConfigError
+{
+    SettingsError(std::string const& message, std::map<std::string, std::string> fields)
+        : ConfigError(message)
+        , fields(std::move(fields))
+    {
+    }
+    std::map<std::string, std::string> fields;
 };
 
 ChannelConfig defaultIngest(std::string const& id, int port);
 ChannelConfig defaultEgress(std::string const& id);
 
-// Called for every channel read from the channels JSON, with its document, after the channel is
-// parsed and before the configuration is validated (an import puts back the kept passphrases).
-using ChannelOverlay = std::function<void(picojson::value const& document, ChannelConfig& channel)>;
-
 LoadedConfig loadFromSources(std::map<std::string, std::string> const& fileValues, std::string const& channelsJsonFromFile,
-    std::map<std::string, std::string> const& envValues, ChannelOverlay const& overlay = {});
+    std::map<std::string, std::string> const& envValues);
 std::map<std::string, std::string> environmentValues();
-void readConfigFile(std::string const& path, std::map<std::string, std::string>* globals, std::string* channelsJson);
+// SRTGW_CONFIG_FILE: its settings, its channels and (when given) its channel_state.
+void readConfigFile(std::string const& path, std::map<std::string, std::string>* globals, std::string* channelsJson,
+    std::map<std::string, std::string>* channelState = nullptr);
+// What the gateway starts with: SRTGW_CONFIG_FILE when the environment names one, else the settings
+// file and the channel state in STATE_DIR, both under the environment (`env`, environmentValues()).
+LoadedConfig loadConfig(std::map<std::string, std::string> const& env);
+
+// The settings the gateway owns and stores itself (settings.json; PUT /api/v1/config, export, import):
+// DECODER, ENCODER, LOG_LEVEL. The others describe the host or the deployment and come from the
+// environment (or SRTGW_CONFIG_FILE).
+std::vector<std::string> ownedKeys();
+bool isOwnedKey(std::string const& key);
+// Whether a channel document sets the channel's audio itself (audio_outputs, audio_preset, or
+// egress.audio_tracks / egress.audio_preset / an audio preset name in egress.preset).
+bool documentSetsAudio(picojson::value const& document);
+// The audio part of a channel, as LoadedConfig::channelState keeps it.
+std::string channelAudioDocument(ChannelConfig const& channel);
 
 std::string channelToJson(ChannelConfig const& channel, bool includeSecrets);
 // What restarts a running channel when it changes: the channel document without `av` (applied live).
@@ -203,8 +235,13 @@ std::string channelSignature(ChannelConfig const& channel);
 ChannelConfig channelFromJson(std::string const& json, ChannelConfig const* previous);
 // PUT /api/v1/channels/:id: the document with the path's id when it has none (also "id": null).
 std::string channelDocumentFor(std::string const& body, std::string const& id);
+// GET /api/v1/config: every effective setting, `origin`, `restart_required`, `owned`, `settings_file`
+// and the channels (no secrets unless asked; the config file is written with them).
 std::string configToJson(LoadedConfig const& loaded, bool includeSecrets);
-std::string configToEnv(Config const& config);
+// GET /api/v1/config/export: what the gateway owns, {"format", "version": 2, "settings", "channel_state"}.
+std::string exportJson(LoadedConfig const& loaded);
+// GET /api/v1/config/export?format=env: the stored owned settings as KEY=value lines.
+std::string exportEnv(LoadedConfig const& loaded);
 // The answer of POST /api/v1/config/import: the configuration (no secrets) and, when there are any,
 // `warnings` (strings).
 std::string importAnswer(LoadedConfig const& loaded, std::vector<std::string> const& warnings);
