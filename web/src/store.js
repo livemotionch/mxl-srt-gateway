@@ -353,14 +353,14 @@ export async function applyRoute(id) {
 export const settingsEdits = reactive({}); // key -> new value (string)
 export const importDraft = reactive({ text: "" });
 
-/** PUT /api/v1/config with the changed keys. LOG_LEVEL applies at once, the others after a restart. */
+/** PUT /api/v1/config with the changed keys. LOG_LEVEL, SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS apply at once, the others after a restart. */
 export async function saveSettings() {
   const keys = Object.keys(settingsEdits);
   const result = await act(() => api.put("/api/v1/config", { ...settingsEdits }));
   if (result) {
     live.config = result;
     for (const key of keys) delete settingsEdits[key];
-    const later = keys.filter((k) => k !== "LOG_LEVEL");
+    const later = keys.filter((k) => !["LOG_LEVEL", "SRT_PEER_URL_HOST", "WIDGET_FRAME_ANCESTORS"].includes(k));
     live.notice = `Saved ${keys.join(", ")}.${later.length ? " Restart the gateway to apply " + later.join(", ") + "." : ""}`;
   }
   return result;

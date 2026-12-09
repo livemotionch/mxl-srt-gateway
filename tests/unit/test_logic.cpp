@@ -1869,26 +1869,134 @@ TEST_CASE("import: an internet-exposed channel imports from the gateway's own ex
     CHECK(channelsOf(store) == current);
 }
 
-TEST_CASE("null is no value in a channel document: PUT/POST keep passphrase, accepted_streamids, peer_allow")
+TEST_CASE("null in a channel document: passphrase null keeps it, a null sub-object does not crash, other nulls keep their meaning")
 {
     auto store = importStore();
     store.upsertChannel("{\"id\":\"srt-1\",\"srt\":{\"accepted_streamids\":[\"a\",\"b\"],\"peer_allow\":[\"10.0.0.0/8\"]}}");
     auto const before = channelsOf(store);
-    store.upsertChannel("{\"id\":\"srt-1\",\"srt\":{\"passphrase\":null,\"accepted_streamids\":null,\"peer_allow\":null},"
-                        "\"backup\":{\"endpoint\":{\"passphrase\":null}},\"audio_outputs\":null,\"program\":{\"audio_pids\":null},"
-                        "\"egress\":{\"streams\":null,\"audio_tracks\":null}}");
+    store.upsertChannel("{\"id\":\"srt-1\",\"srt\":{\"passphrase\":null},\"backup\":{\"endpoint\":{\"passphrase\":null}}}");
     CHECK(channelsOf(store) == before);
     auto channel = store.config().channels[0];
     CHECK(channel.srt.passphrase == "correct horse battery");
     CHECK(channel.backup.endpoint.passphrase == "backup horse battery");
-    CHECK(channel.srt.acceptedStreamIds == std::vector<std::string>{"a", "b"});
-    CHECK(channel.srt.peerAllow == std::vector<std::string>{"10.0.0.0/8"});
-    // Empty values do clear.
-    store.upsertChannel("{\"id\":\"srt-1\",\"srt\":{\"passphrase\":\"\",\"accepted_streamids\":[],\"peer_allow\":[]}}");
+    // A null sub-object reads as an empty one: nothing changes, nothing crashes.
+    store.upsertChannel("{\"id\":\"srt-1\",\"srt\":null,\"backup\":{\"endpoint\":null},\"program\":null,\"target\":null,\"egress\":null}");
+    CHECK(channelsOf(store) == before);
+    store.upsertChannel("{\"id\":\"srt-1\",\"backup\":null}");
+    CHECK(channelsOf(store) == before);
+    // Other nulls clear as before 1.5.1-lm.3 (only the passphrase is kept).
+    store.upsertChannel("{\"id\":\"srt-1\",\"srt\":{\"accepted_streamids\":null,\"peer_allow\":null}}");
     channel = store.config().channels[0];
-    CHECK(channel.srt.passphrase.empty());
     CHECK(channel.srt.acceptedStreamIds.empty());
     CHECK(channel.srt.peerAllow.empty());
-    CHECK_FALSE(json::has(json::parse("{\"a\":null}", nullptr), "a"));
-    CHECK(json::has(json::parse("{\"a\":0}", nullptr), "a"));
+    CHECK(channel.srt.passphrase == "correct horse battery");
+    // "audio_outputs": null clears the outputs, which an ingest needs: rejected, as before.
+    CHECK_THROWS_AS(store.upsertChannel("{\"id\":\"srt-1\",\"audio_outputs\":null}"), ConfigError);
+    CHECK(store.config().channels[0].audioOutputs.size() == 1);
+    // An empty passphrase clears it.
+    store.upsertChannel("{\"id\":\"srt-1\",\"srt\":{\"passphrase\":\"\"}}");
+    CHECK(store.config().channels[0].srt.passphrase.empty());
+    CHECK(json::has(json::parse("{\"a\":null}", nullptr), "a"));
+    CHECK_FALSE(json::field(json::parse("{\"a\":null}", nullptr), "a"));
+}
+
+TEST_CASE("PUT /config: null puts a setting back to its default (or the environment's), with its other name")
+{
+    ConfigStore store(loadFromSources({{"DECODER", "nvdec"}, {"NMOS_PORT", "19010"}, {"NMOS_HOST_ADDRESS", "10.9.9.9"}, {"MXL_HISTORY_DURATION_MS", "2000"}},
+        "[]", {{"WEB_PORT", "8300"}}));
+    CHECK(store.config().decoder == "nvdec");
+    store.replaceGlobals({}, {"DECODER"});
+    CHECK(store.config().decoder == "auto");
+    CHECK(store.snapshot().origin.at("DECODER") == ValueOrigin::Default);
+    CHECK(store.snapshot().restartRequired);
+    store.replaceGlobals({{"ENCODER", "cpu"}}, {"NMOS_PORT", "SRTGW_PUBLIC_IP", "SRTGW_HISTORY_DURATION_NS"});
+    auto const config = store.config();
+    CHECK(config.encoder == "cpu");
+    CHECK(config.nmosPort == 3272);
+    CHECK(config.hostAddress != "10.9.9.9");
+    CHECK(config.historyDurationNs == 1000000000LL);
+    // The environment's value stays: no change, no restart.
+    ConfigStore pinned(loadFromSources({}, "[]", {{"WEB_PORT", "8300"}}));
+    pinned.replaceGlobals({}, {"WEB_PORT"});
+    CHECK(pinned.config().webPort == 8300);
+    CHECK_FALSE(pinned.snapshot().restartRequired);
+    pinned.replaceGlobals({{"WEB_PORT", "9999"}});
+    CHECK(pinned.config().webPort == 8300);
+    CHECK_FALSE(pinned.snapshot().restartRequired);
+
+    // In an import, a null setting is the default too.
+    ConfigStore imported(loadFromSources({{"DECODER", "nvdec"}}, "[]", {}));
+    imported.importJson("{\"DECODER\":null,\"ENCODER\":\"cpu\",\"channels\":[]}");
+    CHECK(imported.config().decoder == "auto");
+    CHECK(imported.config().encoder == "cpu");
+}
+
+TEST_CASE("LOG_LEVEL is stored as the gateway takes it: lower case, the environment first")
+{
+    ConfigStore store(loadFromSources({}, "[]", {}));
+    store.replaceGlobals({{"LOG_LEVEL", "DEBUG"}});
+    CHECK(store.config().logLevel == "debug");
+    store.importEnv("LOG_LEVEL=WARN\nDECODER=auto\n");
+    CHECK(store.config().logLevel == "warn");
+    store.importJson("{\"LOG_LEVEL\":\"Info\",\"channels\":[]}");
+    CHECK(store.config().logLevel == "info");
+    ConfigStore pinned(loadFromSources({}, "[]", {{"LOG_LEVEL", "error"}}));
+    pinned.replaceGlobals({{"LOG_LEVEL", "debug"}});
+    CHECK(pinned.config().logLevel == "error");
+    pinned.importEnv("LOG_LEVEL=DEBUG\n");
+    CHECK(pinned.config().logLevel == "error");
+}
+
+TEST_CASE("import: kept passphrases do not change how a channel document is read (an egress without srt)")
+{
+    auto const egress = std::string("{\"id\":\"out\",\"direction\":\"egress\",\"srt\":{\"mode\":\"caller\",\"remote_host\":\"10.1.1.1\",\"remote_port\":9000");
+    ConfigStore withPassphrase(loadFromSources({}, "[" + egress + ",\"passphrase\":\"correct horse battery\"}}]", {}));
+    ConfigStore without(loadFromSources({}, "[" + egress + "}}]", {}));
+    // Without srt an egress is a caller (the egress defaults), which needs a far end: rejected either way.
+    // (1.5.1-lm.3's first fix wrote {"srt":{"passphrase":…}} into the document, so the channel with a
+    // passphrase became a listener on port 0 and was accepted.)
+    auto const document = std::string("{\"channels\":[{\"id\":\"out\",\"direction\":\"egress\"}]}");
+    CHECK_THROWS_AS(withPassphrase.importJson(document), ConfigError);
+    CHECK_THROWS_AS(without.importJson(document), ConfigError);
+    CHECK(withPassphrase.config().channels[0].srt.passphrase == "correct horse battery");
+    // With its far end, both read the same channel; only the kept passphrase differs.
+    auto const full = std::string("{\"channels\":[{\"id\":\"out\",\"direction\":\"egress\",\"srt\":{\"mode\":\"caller\",\"remote_host\":\"10.2.2.2\",\"remote_port\":9001}}]}");
+    withPassphrase.importJson(full);
+    without.importJson(full);
+    auto a = withPassphrase.config().channels.at(0);
+    auto const b = without.config().channels.at(0);
+    CHECK(a.srt.mode == "caller");
+    CHECK(a.srt.localPort == 0);
+    CHECK(a.srt.passphrase == "correct horse battery");
+    CHECK(b.srt.passphrase.empty());
+    a.srt.passphrase.clear();
+    CHECK(channelToJson(a, true) == channelToJson(b, true));
+    // No backup in the document: none is made up for the kept backup passphrase either.
+    auto store = importStore();
+    store.importJson("{\"SRT_PORT_RANGE\":\"9000-9099\",\"channels\":[{\"id\":\"srt-1\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\",\"local_port\":9000}}]}");
+    auto const channel = store.config().channels.at(0);
+    CHECK(channel.backup.endpoint.passphrase == "backup horse battery");
+    CHECK(channel.backup.endpoint.localPort == defaultIngest("x", 0).backup.endpoint.localPort);
+}
+
+TEST_CASE("import: a channel with a passphrase that is not in the import is a warning in the answer")
+{
+    auto store = importStore();
+    std::string error;
+    auto root = json::parse(configToJson(store.snapshot(), false), &error);
+    auto& channels = root.get<picojson::object>()["channels"].get<picojson::array>();
+    CHECK(store.importJson(picojson::value(root).serialize()).empty());
+    // The id changed: the passphrase cannot follow it.
+    channels[0].get<picojson::object>()["id"] = picojson::value(std::string("srt-renamed"));
+    auto const warnings = store.importJson(picojson::value(root).serialize());
+    REQUIRE(warnings.size() == 1);
+    CHECK(warnings[0].find("srt-1") != std::string::npos);
+    CHECK(warnings[0].find("horse") == std::string::npos);
+    CHECK(store.config().channels.at(0).srt.passphrase.empty());
+    auto const answer = json::parse(importAnswer(store.snapshot(), warnings), &error);
+    REQUIRE(error.empty());
+    CHECK(json::fieldStringList(answer, "warnings") == warnings);
+    CHECK_FALSE(json::has(json::parse(importAnswer(store.snapshot(), {}), &error), "warnings"));
+    // Nothing to keep any more: no warning.
+    CHECK(store.importJson("{\"channels\":[]}").empty());
 }

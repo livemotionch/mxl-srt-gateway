@@ -4,6 +4,9 @@
 #include "media/matrix.hpp"
 #include "srt/access.hpp"
 
+#include <picojson/picojson.h>
+
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -181,8 +184,12 @@ struct LoadedConfig
 ChannelConfig defaultIngest(std::string const& id, int port);
 ChannelConfig defaultEgress(std::string const& id);
 
+// Called for every channel read from the channels JSON, with its document, after the channel is
+// parsed and before the configuration is validated (an import puts back the kept passphrases).
+using ChannelOverlay = std::function<void(picojson::value const& document, ChannelConfig& channel)>;
+
 LoadedConfig loadFromSources(std::map<std::string, std::string> const& fileValues, std::string const& channelsJsonFromFile,
-    std::map<std::string, std::string> const& envValues);
+    std::map<std::string, std::string> const& envValues, ChannelOverlay const& overlay = {});
 std::map<std::string, std::string> environmentValues();
 void readConfigFile(std::string const& path, std::map<std::string, std::string>* globals, std::string* channelsJson);
 
@@ -192,6 +199,9 @@ std::string channelSignature(ChannelConfig const& channel);
 ChannelConfig channelFromJson(std::string const& json, ChannelConfig const* previous);
 std::string configToJson(LoadedConfig const& loaded, bool includeSecrets);
 std::string configToEnv(Config const& config);
+// The answer of POST /api/v1/config/import: the configuration (no secrets) and, when there are any,
+// `warnings` (strings).
+std::string importAnswer(LoadedConfig const& loaded, std::vector<std::string> const& warnings);
 // GET /api/v1/info: versions, the node label, the announced address and the config file.
 std::string infoJson(Config const& config);
 

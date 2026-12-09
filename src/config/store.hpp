@@ -3,7 +3,9 @@
 #include "config/config.hpp"
 
 #include <mutex>
+#include <set>
 #include <string>
+#include <vector>
 
 namespace srtgw
 {
@@ -17,8 +19,10 @@ public:
     void setRestartRequired(bool value);
     ChannelConfig upsertChannel(std::string const& jsonText);
     bool removeChannel(std::string const& id);
-    void replaceGlobals(std::map<std::string, std::string> const& values);
-    void importJson(std::string const& text);
+    // `values` are saved; the keys in `reset` go back to the default (or the environment's value).
+    void replaceGlobals(std::map<std::string, std::string> const& values, std::set<std::string> const& reset = {});
+    // Replaces the settings and the channels. Returns warnings for the import's answer.
+    std::vector<std::string> importJson(std::string const& text);
     void importEnv(std::string const& text);
     void save() const;
 

@@ -7,7 +7,9 @@
 #include "version.hpp"
 
 #include <cctype>
+#include <set>
 #include <sstream>
+#include <vector>
 
 namespace srtgw
 {
@@ -161,18 +163,22 @@ HttpResponse Api::handle(HttpRequest const& request) const
                         return text(400, "{\"error\":\"invalid json\"}");
                     }
                     std::map<std::string, std::string> values;
+                    std::set<std::string> reset;
                     for (auto const& key : globalKeys())
                     {
-                        if (json::has(root, key))
+                        // A null resets the setting to its default (the stack's "reset" sends null).
+                        if (auto const value = json::field(root, key))
                         {
-                            values[key] = json::fieldString(root, key, "");
+                            values[key] = json::asString(*value, "");
+                        }
+                        else if (json::has(root, key))
+                        {
+                            reset.insert(key);
                         }
                     }
-                    store_.replaceGlobals(values);
-                    if (values.count("LOG_LEVEL") != 0)
-                    {
-                        log::setLevel(values.at("LOG_LEVEL"));
-                    }
+                    store_.replaceGlobals(values, reset);
+                    // The level the store took (the environment first, lower case), at once.
+                    log::setLevel(store_.config().logLevel);
                     return text(200, configToJson(store_.snapshot(), false));
                 }
             }
@@ -187,17 +193,22 @@ HttpResponse Api::handle(HttpRequest const& request) const
             }
             if (path.size() == 4 && path[2] == "config" && path[3] == "import" && request.method == "POST")
             {
+                std::vector<std::string> warnings;
                 if (!request.body.empty() && request.body.front() != '{' && request.body.front() != '[')
                 {
                     store_.importEnv(request.body);
                 }
                 else
                 {
-                    store_.importJson(request.body);
+                    warnings = store_.importJson(request.body);
                 }
                 // LOG_LEVEL applies at once, as on PUT /config (an import no longer flags a restart for it).
                 log::setLevel(store_.config().logLevel);
-                return text(200, configToJson(store_.snapshot(), false));
+                for (auto const& warning : warnings)
+                {
+                    log::warn("config_import_warning", {{"warning", warning}});
+                }
+                return text(200, importAnswer(store_.snapshot(), warnings));
             }
             if (path.size() == 3 && path[2] == "channels" && request.method == "GET")
             {

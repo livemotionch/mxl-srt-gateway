@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 namespace srtgw
@@ -65,6 +66,19 @@ bool restartNeeded(Config const& before, Config const& after)
         }
     }
     return false;
+}
+
+// The other name of the same setting, or "".
+std::string aliasOf(std::string const& key)
+{
+    static std::map<std::string, std::string> const aliases = {
+        {"NMOS_HOST_ADDRESS", "SRTGW_PUBLIC_IP"},
+        {"SRTGW_PUBLIC_IP", "NMOS_HOST_ADDRESS"},
+        {"MXL_HISTORY_DURATION_MS", "SRTGW_HISTORY_DURATION_NS"},
+        {"SRTGW_HISTORY_DURATION_NS", "MXL_HISTORY_DURATION_MS"},
+    };
+    auto const it = aliases.find(key);
+    return it == aliases.end() ? std::string() : it->second;
 }
 } // namespace
 
@@ -207,21 +221,25 @@ bool ConfigStore::removeChannel(std::string const& id)
     return true;
 }
 
-void ConfigStore::replaceGlobals(std::map<std::string, std::string> const& values)
+void ConfigStore::replaceGlobals(std::map<std::string, std::string> const& values, std::set<std::string> const& reset)
 {
     std::lock_guard const lock{mutex_};
     auto fileValues = globalValues(loaded_.config);
-    // Only a changed value needs a restart, and only once the change is accepted.
-    bool restart = loaded_.restartRequired;
+    for (auto const& key : reset)
+    {
+        // Back to the default (or the environment): the key and its other name leave the file values.
+        fileValues.erase(key);
+        auto const alias = aliasOf(key);
+        if (!alias.empty())
+        {
+            fileValues.erase(alias);
+        }
+    }
     for (auto const& key : globalKeys())
     {
         auto const it = values.find(key);
         if (it != values.end())
         {
-            if (isRestartKey(key) && it->second != fileValues[key])
-            {
-                restart = true;
-            }
             fileValues[key] = it->second;
         }
     }
@@ -237,19 +255,16 @@ void ConfigStore::replaceGlobals(std::map<std::string, std::string> const& value
         channels += channelToJson(channel, true);
     }
     channels += "]";
-    auto const filePath = loaded_.config.configFile;
+    // loadFromSources sets LOG_LEVEL as it applies (the environment first, lower case).
     auto reloaded = loadFromSources(fileValues, channels, loaded_.env);
-    reloaded.config.configFile = filePath;
-    reloaded.restartRequired = restart;
-    if (values.count("LOG_LEVEL") != 0)
-    {
-        reloaded.config.logLevel = values.at("LOG_LEVEL");
-    }
+    reloaded.config.configFile = loaded_.config.configFile;
+    // Only a changed value needs a restart, and only once the change is accepted.
+    reloaded.restartRequired = loaded_.restartRequired || restartNeeded(loaded_.config, reloaded.config);
     loaded_ = std::move(reloaded);
     persistUnlocked();
 }
 
-void ConfigStore::importJson(std::string const& text)
+std::vector<std::string> ConfigStore::importJson(std::string const& text)
 {
     std::map<std::string, std::string> globals;
     std::string error;
@@ -260,77 +275,73 @@ void ConfigStore::importJson(std::string const& text)
     }
     for (auto const& key : globalKeys())
     {
-        if (!json::has(root, key))
+        // A missing key, and a null one, is the default (or the environment's value).
+        auto const value = json::field(root, key);
+        if (!value)
         {
             continue;
         }
-        auto const value = json::field(root, key);
-        if (value && (value->is<picojson::object>() || value->is<picojson::array>()))
+        if (value->is<picojson::object>() || value->is<picojson::array>())
         {
             globals[key] = value->serialize();
         }
         else
         {
-            globals[key] = json::fieldString(root, key, "");
+            globals[key] = json::asString(*value, "");
         }
     }
-    // The channel documents, held by value for the whole import. Until 1.5.1-lm.2 the loop below ran
-    // over `json::field(root, "channels")->get<picojson::array>()`, an array inside a temporary that
-    // was destroyed before the loop's first step: every import with channels read freed memory and
-    // the gateway's own export segfaulted it.
-    auto sent = json::fieldValue(root, "channels");
-    std::lock_guard const lock{mutex_};
-    // A passphrase that the import does not carry (an export without ?secrets=1 never does) stays.
-    // It goes into the channel's document before loadFromSources validates it, so a channel that
-    // needs one (exposure "internet") imports from the gateway's own export.
-    if (sent.is<picojson::array>())
-    {
-        for (auto& item : sent.get<picojson::array>())
-        {
-            if (!item.is<picojson::object>())
-            {
-                continue;
-            }
-            auto const id = json::fieldString(item, "id", "");
-            auto const old = std::find_if(loaded_.config.channels.begin(), loaded_.config.channels.end(),
-                [&](ChannelConfig const& channel) { return !id.empty() && channel.id == id; });
-            if (old == loaded_.config.channels.end())
-            {
-                continue;
-            }
-            // A missing or null sub-object becomes an object that holds only the passphrase.
-            auto object = [](picojson::object& parent, std::string const& key) -> picojson::object& {
-                auto& value = parent[key];
-                if (!value.is<picojson::object>())
-                {
-                    value = picojson::value(picojson::object{});
-                }
-                return value.get<picojson::object>();
-            };
-            auto& channel = item.get<picojson::object>();
-            if (!json::has(json::fieldValue(item, "srt"), "passphrase") && !old->srt.passphrase.empty())
-            {
-                object(channel, "srt")["passphrase"] = picojson::value(old->srt.passphrase);
-            }
-            if (!json::has(json::fieldValue(json::fieldValue(item, "backup"), "endpoint"), "passphrase") &&
-                !old->backup.endpoint.passphrase.empty())
-            {
-                object(object(channel, "backup"), "endpoint")["passphrase"] = picojson::value(old->backup.endpoint.passphrase);
-            }
-        }
-    }
+    // The channel documents, held by value for the whole import. Until 1.5.1-lm.2 this loop ran over
+    // `json::field(root, "channels")->get<picojson::array>()`, an array inside a temporary that was
+    // destroyed before the loop's first step: every import with channels read freed memory and the
+    // gateway's own export segfaulted it.
+    auto const sent = json::fieldValue(root, "channels");
     std::string channels;
     if (!sent.is<picojson::null>())
     {
         channels = sent.serialize();
     }
-    auto reloaded = loadFromSources(globals, channels, loaded_.env);
+    std::lock_guard const lock{mutex_};
+    // An import builds every channel from its document and the defaults, like a new one. Only the
+    // passphrases carry over from the channel with the same id, when the document has none (an export
+    // without ?secrets=1 never has; "passphrase": null is none too, "" clears). They are put back on
+    // the parsed channel before the configuration is validated, so a channel that needs one (exposure
+    // "internet") imports from the gateway's own export, and the document itself is read unchanged.
+    std::set<std::string> imported;
+    auto keep = [&](picojson::value const& document, ChannelConfig& channel) {
+        imported.insert(channel.id);
+        for (auto const& old : loaded_.config.channels)
+        {
+            if (old.id != channel.id)
+            {
+                continue;
+            }
+            if (!json::field(json::fieldValue(document, "srt"), "passphrase"))
+            {
+                channel.srt.passphrase = old.srt.passphrase;
+            }
+            if (!json::field(json::fieldValue(json::fieldValue(document, "backup"), "endpoint"), "passphrase"))
+            {
+                channel.backup.endpoint.passphrase = old.backup.endpoint.passphrase;
+            }
+        }
+    };
+    auto reloaded = loadFromSources(globals, channels, loaded_.env, keep);
+    // A passphrase can carry over only by id: say so when a channel that had one is not in the import.
+    std::vector<std::string> warnings;
+    for (auto const& old : loaded_.config.channels)
+    {
+        if ((!old.srt.passphrase.empty() || !old.backup.endpoint.passphrase.empty()) && imported.count(old.id) == 0)
+        {
+            warnings.push_back("channel " + old.id + " had a passphrase and is not in the import (no channel with that id): its passphrase is gone");
+        }
+    }
     reloaded.config.configFile = loaded_.config.configFile;
     // Importing the same config again (the stack loads every function's export with a production)
     // changes nothing and needs no restart; channels apply live.
     reloaded.restartRequired = loaded_.restartRequired || restartNeeded(loaded_.config, reloaded.config);
     loaded_ = std::move(reloaded);
     persistUnlocked();
+    return warnings;
 }
 
 void ConfigStore::importEnv(std::string const& text)

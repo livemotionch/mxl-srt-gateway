@@ -48,7 +48,7 @@ const DESCRIPTIONS = {
   LOG_LEVEL: "error, warn, info, debug or trace. Applies at once.",
 };
 const ALIASES = ["SRTGW_PUBLIC_IP", "SRTGW_HISTORY_DURATION_NS"];
-const META = ["origin", "restart_required", "channels"];
+const META = ["origin", "restart_required", "channels", "warnings"];
 const LIVE = ["LOG_LEVEL", "SRT_PEER_URL_HOST", "WIDGET_FRAME_ANCESTORS"];
 
 const settings = computed(() => {
@@ -62,8 +62,8 @@ const settings = computed(() => {
         key,
         value: String(config[key] ?? ""),
         origin,
-        // Without a configuration file a restart forgets a saved value, so only LOG_LEVEL (at once) is worth saving.
-        editable: origin !== "env" && !ALIASES.includes(key) && (hasConfigFile.value || key === "LOG_LEVEL"),
+        // Without a configuration file a restart forgets a saved value, so only the settings that apply at once are worth saving.
+        editable: origin !== "env" && !ALIASES.includes(key) && (hasConfigFile.value || LIVE.includes(key)),
         // Applied at once (isRestartKey in src/config/config.cpp): LOG_LEVEL, SRT_PEER_URL_HOST, WIDGET_FRAME_ANCESTORS.
         restart: !LIVE.includes(key),
       };
@@ -129,13 +129,14 @@ async function doImport() {
     }
   }
   try {
-    await importConfig(importDraft.text);
+    const result = await importConfig(importDraft.text);
+    const warnings = result?.warnings?.length ? ` Warning: ${result.warnings.join("; ")}.` : "";
     importMsg.value = {
-      kind: "ok",
+      kind: warnings ? "err" : "ok",
       text:
-        importKind.value === "json"
-          ? "Imported. The channels, LOG_LEVEL, SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS apply now; a changed other setting after a restart. Passphrases the document does not carry were kept."
-          : "Imported. A changed setting applies after a restart (LOG_LEVEL, SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS at once).",
+        (importKind.value === "json"
+          ? "Imported. The channels, LOG_LEVEL, SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS apply now; a changed other setting after a restart. The channels are built from the document and the defaults; passphrases the document does not carry were kept for the channels with the same id."
+          : "Imported. A changed setting applies after a restart (LOG_LEVEL, SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS at once).") + warnings,
     };
     importDraft.text = "";
     loadExport();
@@ -151,11 +152,11 @@ const seed = computed(() => live.config?.NMOS_SEED || "srtgw");
     <h3>Configuration</h3>
     <p class="note" style="margin-top: 0">
       Precedence: environment (ENV), then the configuration file (FILE), then the default. ENV settings are read-only here. Saved values go into
-      <code>{{ live.info?.config_file || "SRTGW_CONFIG_FILE" }}</code> and apply when the gateway starts again, except LOG_LEVEL, which applies at
-      once. Channels are set on the Channels and Audio tabs and apply at once.
+      <code>{{ live.info?.config_file || "SRTGW_CONFIG_FILE" }}</code> and apply when the gateway starts again, except LOG_LEVEL, SRT_PEER_URL_HOST and
+      WIDGET_FRAME_ANCESTORS, which apply at once. Channels are set on the Channels and Audio tabs and apply at once.
     </p>
     <div v-if="live.info && !hasConfigFile" class="warnbox">
-      SRTGW_CONFIG_FILE is not set: nothing is written to a file. Only LOG_LEVEL can be changed here; channel changes last until the gateway restarts.
+      SRTGW_CONFIG_FILE is not set: nothing is written to a file. Only LOG_LEVEL, SRT_PEER_URL_HOST and WIDGET_FRAME_ANCESTORS can be changed here (until the gateway restarts, like channel changes).
     </div>
     <div class="actions" style="margin-top: 0">
       <span class="spacer"></span>

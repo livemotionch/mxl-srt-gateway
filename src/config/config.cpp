@@ -129,9 +129,10 @@ SrtEndpointConfig srtFromJson(picojson::value const& value, SrtEndpointConfig fa
     srt.remoteHost = json::fieldString(value, "remote_host", srt.remoteHost);
     srt.remotePort = json::fieldInt(value, "remote_port", srt.remotePort);
     srt.latencyMs = json::fieldInt(value, "latency_ms", srt.latencyMs);
-    if (json::has(value, "passphrase"))
+    // "passphrase": null keeps the passphrase like a missing key (the export never carries it); "" clears it.
+    if (auto const passphrase = json::field(value, "passphrase"))
     {
-        srt.passphrase = json::fieldString(value, "passphrase", "");
+        srt.passphrase = json::asString(*passphrase, "");
     }
     srt.pbkeylen = json::fieldInt(value, "pbkeylen", srt.pbkeylen);
     srt.streamId = json::fieldString(value, "streamid", srt.streamId);
@@ -590,7 +591,7 @@ std::string assignListenerPort(Config const& config, ChannelConfig const& channe
 }
 
 LoadedConfig loadFromSources(std::map<std::string, std::string> const& fileValues, std::string const& channelsJsonFromFile,
-    std::map<std::string, std::string> const& envValues)
+    std::map<std::string, std::string> const& envValues, ChannelOverlay const& overlay)
 {
     LoadedConfig loaded;
     loaded.env = envValues;
@@ -771,6 +772,10 @@ LoadedConfig loadFromSources(std::map<std::string, std::string> const& fileValue
             for (auto const& item : root.get<picojson::array>())
             {
                 loaded.config.channels.push_back(channelFromJson(item.serialize(), nullptr));
+                if (overlay)
+                {
+                    overlay(item, loaded.config.channels.back());
+                }
             }
         }
     }
@@ -1175,6 +1180,17 @@ std::string configToJson(LoadedConfig const& loaded, bool includeSecrets)
     }
     obj["channels"] = picojson::value(channels);
     return picojson::value(obj).serialize();
+}
+
+std::string importAnswer(LoadedConfig const& loaded, std::vector<std::string> const& warnings)
+{
+    std::string error;
+    auto answer = json::parse(configToJson(loaded, false), &error);
+    if (!warnings.empty())
+    {
+        answer.get<picojson::object>()["warnings"] = json::stringList(warnings);
+    }
+    return answer.serialize();
 }
 
 std::string configToEnv(Config const& config)
