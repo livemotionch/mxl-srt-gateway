@@ -237,6 +237,14 @@ ChannelConfig* channelById(Config& config, std::string const& id)
 ConfigStore::ConfigStore(LoadedConfig loaded)
     : loaded_(std::move(loaded))
 {
+    // Entries the start dropped stay dropped: without this a later restart (e.g. with a document
+    // that no longer sets the audio) would bring an old matrix back. Best effort, logged on failure.
+    if (loaded_.channelStateDropped && loaded_.config.configFile.empty() && !loaded_.config.channelStateFile.empty())
+    {
+        log::info("channel_state_rewritten", {{"file", loaded_.config.channelStateFile}});
+        saveChannelStateUnlocked(loaded_);
+    }
+    loaded_.channelStateDropped = false;
 }
 
 LoadedConfig ConfigStore::snapshot() const
@@ -667,7 +675,13 @@ std::vector<std::string> ConfigStore::importJson(std::string const& text)
         warnings.push_back("not imported, set by the exporting gateway's environment: " +
                            joined(std::vector<std::string>(envOnSource.begin(), envOnSource.end())));
     }
-    bool const replaceState = json::objectPtr(settingsValue) != nullptr;
+    // Only an import with a channel_state object replaces the channel state; without one (an older
+    // export, a settings-only document) it stays as it is.
+    bool const replaceState = json::objectPtr(stateValue) != nullptr;
+    if (json::objectPtr(settingsValue) != nullptr && !replaceState)
+    {
+        warnings.push_back("channel_state: not in the import (or not an object), so the stored audio matrices are unchanged");
+    }
     std::lock_guard const lock{mutex_};
     return importSettingsUnlocked(given, std::move(warnings), channelState, replaceState);
 }
@@ -761,6 +775,7 @@ std::vector<std::string> ConfigStore::importSettingsUnlocked(std::map<std::strin
         // and dropped with a warning, the others still apply), and a channel whose stored matrix is
         // not in the import goes back to its own audio (its document's, or the defaults), live.
         std::map<std::string, std::string> state;
+        std::string const droppedNote = "its stored matrix is dropped and the channel goes back to its own audio (its document's, or the defaults)";
         for (auto const& item : channelState)
         {
             std::string error;
@@ -768,7 +783,7 @@ std::vector<std::string> ConfigStore::importSettingsUnlocked(std::map<std::strin
             auto const patch = channelAudioPatch(json::parse(item.second, &error), &skipped);
             if (patch.empty())
             {
-                warnings.push_back("channel_state " + item.first + ": no audio_outputs or egress.audio_tracks array, skipped");
+                warnings.push_back("channel_state " + item.first + ": no audio_outputs or egress.audio_tracks array, skipped; " + droppedNote);
                 continue;
             }
             if (!skipped.empty())
@@ -800,7 +815,7 @@ std::vector<std::string> ConfigStore::importSettingsUnlocked(std::map<std::strin
             }
             catch (ConfigError const& ex)
             {
-                warnings.push_back("channel_state " + item.first + ": not applied, skipped (" + ex.what() + ")");
+                warnings.push_back("channel_state " + item.first + ": not applied (" + ex.what() + "), skipped; " + droppedNote);
                 continue;
             }
             reloaded.config = std::move(trial);

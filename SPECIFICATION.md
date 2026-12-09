@@ -548,8 +548,9 @@ Every setting has one owner and is stored only there.
   | "egress": {"audio_tracks"}}}}`. No channels, secrets or host values.
 - `POST /api/v1/config/import` replaces the stored owned settings (a missing
   one is reset; one the environment sets here, or a value it cannot take, is
-  skipped) and replaces the channel state as a whole: each entry on its own
-  (one that does not apply is skipped), an unknown id is kept and applies when
+  skipped) and, when it has a `channel_state` object, replaces the channel
+  state as a whole: each entry on its own (one that does not apply is skipped:
+  that channel's matrix is dropped and it goes back to its own audio), an unknown id is kept and applies when
   that channel is created (with a config file it is skipped), and a channel
   whose matrix is not in the import goes back, live, to its own document's
   audio or the defaults. Nothing else:

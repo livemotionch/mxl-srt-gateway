@@ -970,6 +970,7 @@ LoadedConfig loadConfig(std::map<std::string, std::string> const& env)
         }
     }
     // Only the audio of each entry, and only entries that have audio.
+    bool dropped = false;
     for (auto it = channelState.begin(); it != channelState.end();)
     {
         std::string error;
@@ -979,6 +980,7 @@ LoadedConfig loadConfig(std::map<std::string, std::string> const& env)
         {
             log::warn("channel_state_entry_ignored", {{"channel", it->first}, {"error", "no audio_outputs or egress.audio_tracks array"}});
             it = channelState.erase(it);
+            dropped = true;
             continue;
         }
         it->second = patch;
@@ -989,6 +991,7 @@ LoadedConfig loadConfig(std::map<std::string, std::string> const& env)
     loaded.config.settingsFile = settingsPath;
     loaded.config.channelStateFile = statePath;
     loaded.channelState = channelState;
+    loaded.channelStateDropped = dropped;
     // The channels the orchestrator seeds (SRTGW_CHANNELS_JSON) whose document sets the audio itself:
     // the document wins over a stored matrix, as on a PUT of the channel (ConfigStore::upsertChannel).
     std::set<std::string> documentSetsIt;
@@ -1023,6 +1026,7 @@ LoadedConfig loadConfig(std::map<std::string, std::string> const& env)
         {
             log::info("channel_state_replaced_by_document", {{"channel", channel.id}});
             loaded.channelState.erase(state);
+            loaded.channelStateDropped = true;
             continue;
         }
         auto const before = channel;
@@ -1037,6 +1041,7 @@ LoadedConfig loadConfig(std::map<std::string, std::string> const& env)
             log::warn("channel_state_entry_ignored", {{"channel", channel.id}, {"error", ex.what()}});
             channel = before;
             loaded.channelState.erase(state);
+            loaded.channelStateDropped = true;
         }
     }
     return loaded;
