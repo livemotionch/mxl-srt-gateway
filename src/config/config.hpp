@@ -191,6 +191,9 @@ struct LoadedConfig
     // Per channel id, the audio its own document gave it (or the defaults), without the matrix: what
     // the channel goes back to when its stored matrix is dropped. Not stored; rebuilt from the documents.
     std::map<std::string, std::string> documentAudio;
+    // loadConfig dropped stored channel state entries (no audio, not applicable, or replaced by a
+    // seeded document's audio): ConfigStore writes channel-state.json once at start, so they stay dropped.
+    bool channelStateDropped = false;
 };
 
 // A rejected PUT /api/v1/config: why, per setting.

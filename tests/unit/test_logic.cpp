@@ -2253,21 +2253,58 @@ TEST_CASE("channel-state.json: a bad entry or an unreadable file is skipped, the
     std::filesystem::remove_all(dir);
 }
 
-TEST_CASE("start: a seeded document that sets the audio itself wins over the stored matrix")
+TEST_CASE("start: a seeded document that sets the audio itself wins over the stored matrix, and the drop is written")
 {
     auto const dir = freshStateDir("seed-audio");
     {
         ConfigStore store(loadConfig(stackEnv(dir)));
         store.setChannelAudio(kMatrix);
     }
+    REQUIRE(fileText(dir / "channel-state.json").find("srt-1") != std::string::npos);
     // The orchestrator now seeds srt-1 with an audio preset of its own (as a PUT with it would).
     auto seeded = std::string(kSeedChannels);
     seeded.replace(seeded.find("\"label\":\"srt-1\","), std::string("\"label\":\"srt-1\",").size(), "\"label\":\"srt-1\",\"audio_preset\":\"sequential\",");
-    auto const loaded = loadConfig(stackEnv(dir, {{"SRTGW_CHANNELS_JSON", seeded}}));
-    CHECK(loaded.config.channels.at(0).audioOutputs.at(0).channels == 16);
-    CHECK(loaded.channelState.count("srt-1") == 0);
-    // Without audio in the document the stored matrix applies, as before.
-    CHECK(loadConfig(stackEnv(dir)).config.channels.at(0).audioOutputs.at(0).channels == 2);
+    {
+        ConfigStore store(loadConfig(stackEnv(dir, {{"SRTGW_CHANNELS_JSON", seeded}})));
+        CHECK(store.config().channels.at(0).audioOutputs.at(0).channels == 16);
+        CHECK(store.snapshot().channelState.count("srt-1") == 0);
+    }
+    // Written at that start: the next restart, with a document without audio, does not bring it back.
+    CHECK(fileText(dir / "channel-state.json").find("srt-1") == std::string::npos);
+    ConfigStore restarted(loadConfig(stackEnv(dir)));
+    CHECK(restarted.config().channels.at(0).audioOutputs.at(0).channels == 16);
+    CHECK(restarted.snapshot().channelState.empty());
+
+    // Without audio in the document the stored matrix applies, as before, and nothing is rewritten.
+    restarted.setChannelAudio(kMatrix);
+    auto const stored = fileText(dir / "channel-state.json");
+    ConfigStore again(loadConfig(stackEnv(dir)));
+    CHECK(again.config().channels.at(0).audioOutputs.at(0).channels == 2);
+    CHECK(fileText(dir / "channel-state.json") == stored);
+
+    // An entry that does not apply at start is dropped from the file too.
+    std::ofstream(dir / "channel-state.json") << "{\"channel_state\":{\"srt-1\":{\"audio_outputs\":[{\"channels\":200}]},\"ghost\":{\"x\":1}}}";
+    ConfigStore cleaned(loadConfig(stackEnv(dir)));
+    CHECK(cleaned.snapshot().channelState.empty());
+    CHECK(parsed(fileText(dir / "channel-state.json")).serialize() == "{\"channel_state\":{},\"version\":1}");
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("import: a document without channel_state leaves the matrices and says so")
+{
+    auto const dir = freshStateDir("settings-only");
+    ConfigStore store(loadConfig(stackEnv(dir)));
+    store.setChannelAudio(kMatrix);
+    auto const stored = fileText(dir / "channel-state.json");
+    auto const warnings = store.importJson("{\"format\":\"mxl-srt-gateway\",\"version\":2,\"settings\":{\"DECODER\":\"cpu\"}}");
+    CHECK(hasWarning(warnings, "channel_state: not in the import"));
+    CHECK(store.config().decoder == "cpu");
+    CHECK(store.config().channels.at(0).audioOutputs.at(0).channels == 2);
+    CHECK(store.snapshot().channelState.count("srt-1") == 1);
+    CHECK(fileText(dir / "channel-state.json") == stored);
+    // channel_state that is not an object counts as none.
+    CHECK(hasWarning(store.importJson("{\"version\":2,\"settings\":{},\"channel_state\":[]}"), "channel_state: not in the import"));
+    CHECK(store.snapshot().channelState.count("srt-1") == 1);
     std::filesystem::remove_all(dir);
 }
 
@@ -2316,6 +2353,7 @@ TEST_CASE("import: one bad channel_state entry is skipped and dropped, the rest 
                       "\"x\":{\"label\":\"nothing\"},\"y\":\"not an object\"}}"));
     CHECK(hasWarning(warnings, "channel_state srt-1: not applied"));
     CHECK(hasWarning(warnings, "channel_state x: no audio"));
+    CHECK(hasWarning(warnings, "channel_state srt-1: not applied (srt-1 audio channel count must be 2-64; ), skipped; its stored matrix is dropped and the channel goes back to its own audio"));
     CHECK(hasWarning(warnings, "channel_state y: not an object"));
     auto const snapshot = store.snapshot();
     CHECK(snapshot.config.decoder == "cpu");

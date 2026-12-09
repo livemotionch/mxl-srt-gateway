@@ -144,7 +144,9 @@ orchestrator), and the A/V delays to whoever sets them through `/api/v1/av`.
   `audio_preset`, `egress.audio_tracks`, `egress.audio_preset`), on a `PUT`
   or in `SRTGW_CHANNELS_JSON` at start, replaces it, and `DELETE` removes it.
   An entry that does not apply is skipped and dropped
-  (`channel_state_entry_ignored`). A state volume that cannot be written logs
+  (`channel_state_entry_ignored`). Entries dropped at start are written out
+  at once (`channel_state_rewritten`), so a later restart does not bring them
+  back. A state volume that cannot be written logs
   `channel_state_not_saved` (the matrix still applies).
 - **With `SRTGW_CONFIG_FILE`** (standalone): that file holds every setting
   that was set, the channels with their passphrases and `channel_state`, as
@@ -173,8 +175,10 @@ state as a whole: the channels `channel_state` names get that audio (only
 `audio_outputs` and `egress.audio_tracks`; for an id with no channel yet it
 is kept and applies when the channel is created; with a config file it is
 skipped), each entry on its own (one that does not apply is skipped with a
-warning), and a channel whose matrix is not in it goes back, live, to the
-audio of its own document or the defaults. It never
+warning: that channel's matrix is dropped and it goes back to its own audio),
+and a channel whose matrix is not in it goes back, live, to the audio of its
+own document or the defaults. An import without a `channel_state` object
+leaves the matrices as they are (with a warning when it has `settings`). It never
 changes the channel list, a passphrase or a host setting. Importing the
 gateway's own export is a no-op, and `restart_required` is set only when
 `DECODER` or `ENCODER` changed (`LOG_LEVEL` and the matrices apply at once).
