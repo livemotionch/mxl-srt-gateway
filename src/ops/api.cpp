@@ -309,15 +309,7 @@ HttpResponse Api::handle(HttpRequest const& request) const
                 }
                 if (path.size() == 4 && request.method == "PUT")
                 {
-                    std::string body = request.body;
-                    std::string error;
-                    auto root = json::parse(body, &error);
-                    if (error.empty() && root.is<picojson::object>() && !json::has(root, "id"))
-                    {
-                        root.get<picojson::object>()["id"] = picojson::value(id);
-                        body = root.serialize();
-                    }
-                    auto const channel = store_.upsertChannel(body);
+                    auto const channel = store_.upsertChannel(channelDocumentFor(request.body, id));
                     return text(200, channelToJson(channel, false));
                 }
                 if (path.size() == 4 && request.method == "DELETE")

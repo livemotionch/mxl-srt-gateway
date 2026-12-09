@@ -2000,3 +2000,88 @@ TEST_CASE("import: a channel with a passphrase that is not in the import is a wa
     // Nothing to keep any more: no warning.
     CHECK(store.importJson("{\"channels\":[]}").empty());
 }
+
+TEST_CASE("a reset re-derives the settings derived from it and leaves the config file")
+{
+    auto const path = std::filesystem::temp_directory_path() / "srtgw-reset-test.json";
+    std::filesystem::remove(path);
+    auto loaded = loadFromSources({{"NMOS_REGISTRY_ADDRESS", "10.0.0.5"}, {"NMOS_REGISTRY_PORT", "4000"}, {"HOST_ID", "studio-a"},
+                                      {"MXL_DOMAIN_SCAN_PATH", "/mnt/mxl"}, {"DECODER", "cpu"}},
+        "[]", {{"WEB_PORT", "8300"}});
+    loaded.config.configFile = path.string();
+    ConfigStore store(std::move(loaded));
+    auto config = store.config();
+    CHECK(config.nmosQueryAddress == "10.0.0.5");
+    CHECK(config.nmosQueryPort == 4001);
+    CHECK(config.nmosSeed == "studio-a-srtgw");
+    auto const studioDomain = config.mxlOutputDomainId;
+    CHECK(config.mxlOutputDomainDir == "/mnt/mxl/srtgw-" + studioDomain.substr(0, 8));
+    auto const exportBefore = configToJson(store.snapshot(), false);
+
+    store.replaceGlobals({}, {"NMOS_REGISTRY_ADDRESS", "NMOS_REGISTRY_PORT", "HOST_ID", "MXL_DOMAIN_SCAN_PATH"});
+    config = store.config();
+    CHECK(config.nmosRegistryAddress.empty());
+    CHECK(config.nmosQueryAddress.empty());
+    CHECK(config.nmosQueryPort == 3211);
+    CHECK(config.hostId != "studio-a");
+    CHECK(config.nmosSeed == config.hostId + "-srtgw");
+    CHECK(config.mxlOutputDomainId != studioDomain);
+    CHECK(config.mxlDomainScanPath == "/Volumes/mxl");
+    CHECK(config.mxlOutputDomainDir.rfind("/Volumes/mxl/srtgw-", 0) == 0);
+    CHECK(config.decoder == "cpu");
+    CHECK(store.snapshot().origin.at("NMOS_QUERY_ADDRESS") == ValueOrigin::Default);
+
+    // The file holds only what was set: DECODER (and the channels), not the reset keys, the defaults,
+    // the derived values or the environment's WEB_PORT.
+    std::map<std::string, std::string> fileValues;
+    std::string channelsJson;
+    readConfigFile(path.string(), &fileValues, &channelsJson);
+    CHECK(fileValues == std::map<std::string, std::string>{{"DECODER", "cpu"}});
+    CHECK(channelsJson == "[]");
+    // ... and a start from that file gives the same configuration.
+    auto restarted = loadFromSources(fileValues, channelsJson, {{"WEB_PORT", "8300"}});
+    restarted.restartRequired = store.snapshot().restartRequired;
+    CHECK(configToJson(restarted, false) == configToJson(store.snapshot(), false));
+
+    // A setting that is set stays in the file; the export still lists every effective value.
+    store.replaceGlobals({{"NMOS_REGISTRY_ADDRESS", "10.0.0.6"}});
+    fileValues.clear();
+    readConfigFile(path.string(), &fileValues, &channelsJson);
+    CHECK(fileValues == std::map<std::string, std::string>{{"DECODER", "cpu"}, {"NMOS_REGISTRY_ADDRESS", "10.0.0.6"}});
+    CHECK(store.config().nmosQueryAddress == "10.0.0.6");
+    std::string error;
+    auto const exported = json::parse(configToJson(store.snapshot(), false), &error);
+    for (auto const& key : globalKeys())
+    {
+        CHECK_MESSAGE(json::has(exported, key), key);
+    }
+    CHECK(json::has(json::parse(exportBefore, &error), "NMOS_QUERY_ADDRESS"));
+    // An import of that export marks what it carries as set, as before (an import replaces the settings).
+    store.importJson(configToJson(store.snapshot(), false));
+    fileValues.clear();
+    readConfigFile(path.string(), &fileValues, &channelsJson);
+    CHECK(fileValues.count("NMOS_QUERY_ADDRESS") == 1);
+    CHECK(fileValues.count("HOST_ID") == 1);
+    // The environment's value stays out of the file (it wins anyway).
+    CHECK(fileValues.count("WEB_PORT") == 0);
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("a null id or srt is no id or srt")
+{
+    // A new egress with "srt": null is a caller like one without srt.
+    auto const egress = channelFromJson("{\"id\":\"out\",\"direction\":\"egress\",\"srt\":null}", nullptr);
+    CHECK(egress.srt.mode == "caller");
+    CHECK(egress.srt.localPort == 0);
+    CHECK(channelToJson(egress, true) == channelToJson(channelFromJson("{\"id\":\"out\",\"direction\":\"egress\"}", nullptr), true));
+    // PUT /channels/:id with "id": null (or none) updates that channel, it does not make a new one.
+    std::string error;
+    CHECK(json::fieldString(json::parse(channelDocumentFor("{\"id\":null,\"label\":\"x\"}", "srt-1"), &error), "id") == "srt-1");
+    CHECK(json::fieldString(json::parse(channelDocumentFor("{\"label\":\"x\"}", "srt-1"), &error), "id") == "srt-1");
+    CHECK(json::fieldString(json::parse(channelDocumentFor("{\"id\":\"other\"}", "srt-1"), &error), "id") == "other");
+    CHECK(channelDocumentFor("not json", "srt-1") == "not json");
+    auto store = importStore();
+    store.upsertChannel(channelDocumentFor("{\"id\":null,\"label\":\"camera\"}", "srt-1"));
+    REQUIRE(store.config().channels.size() == 1);
+    CHECK(store.config().channels[0].label == "camera");
+}

@@ -197,6 +197,8 @@ std::string channelToJson(ChannelConfig const& channel, bool includeSecrets);
 // What restarts a running channel when it changes: the channel document without `av` (applied live).
 std::string channelSignature(ChannelConfig const& channel);
 ChannelConfig channelFromJson(std::string const& json, ChannelConfig const* previous);
+// PUT /api/v1/channels/:id: the document with the path's id when it has none (also "id": null).
+std::string channelDocumentFor(std::string const& body, std::string const& id);
 std::string configToJson(LoadedConfig const& loaded, bool includeSecrets);
 std::string configToEnv(Config const& config);
 // The answer of POST /api/v1/config/import: the configuration (no secrets) and, when there are any,

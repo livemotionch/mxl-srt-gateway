@@ -973,7 +973,8 @@ ChannelConfig channelFromJson(std::string const& text, ChannelConfig const* prev
     channel.label = json::fieldString(root, "label", channel.label);
     channel.direction = json::fieldString(root, "direction", channel.direction);
     channel.enabled = json::fieldBool(root, "enabled", channel.enabled);
-    if (channel.direction == "egress" && previous == nullptr && !json::has(root, "srt"))
+    // "srt": null is no srt: a new egress is a caller.
+    if (channel.direction == "egress" && previous == nullptr && !json::field(root, "srt"))
     {
         channel.srt.mode = "caller";
         channel.srt.localPort = 0;
@@ -1122,6 +1123,18 @@ ChannelConfig channelFromJson(std::string const& text, ChannelConfig const* prev
         channel.egress.audioTracks = presetEgress(channel.direction == "egress" ? "stereo" : "8x-stereo-aac");
     }
     return channel;
+}
+
+std::string channelDocumentFor(std::string const& body, std::string const& id)
+{
+    std::string error;
+    auto root = json::parse(body, &error);
+    if (!error.empty() || !root.is<picojson::object>() || json::field(root, "id"))
+    {
+        return body;
+    }
+    root.get<picojson::object>()["id"] = picojson::value(id);
+    return root.serialize();
 }
 
 std::string configToJson(LoadedConfig const& loaded, bool includeSecrets)

@@ -68,6 +68,23 @@ bool restartNeeded(Config const& before, Config const& after)
     return false;
 }
 
+// The settings that come from the config file (or were saved or imported), as the file holds them.
+// Defaults, derived values (NMOS_QUERY_ADDRESS from the registry, NMOS_SEED and the output domain
+// from HOST_ID, ...) and the environment's values are not among them, so they stay derived.
+std::map<std::string, std::string> fileGlobals(LoadedConfig const& loaded)
+{
+    std::map<std::string, std::string> values;
+    for (auto const& item : globalValues(loaded.config))
+    {
+        auto const origin = loaded.origin.find(item.first);
+        if (origin != loaded.origin.end() && origin->second == ValueOrigin::File)
+        {
+            values.insert(item);
+        }
+    }
+    return values;
+}
+
 // The other name of the same setting, or "".
 std::string aliasOf(std::string const& key)
 {
@@ -111,7 +128,20 @@ void ConfigStore::persistUnlocked() const
     {
         return;
     }
-    auto const text = configToJson(loaded_, true);
+    // Only the settings that come from the file go back into it (see fileGlobals): a default, a
+    // derived value, a setting reset with null and the environment's values stay out of it.
+    std::string error;
+    auto document = json::parse(configToJson(loaded_, true), &error);
+    auto& object = document.get<picojson::object>();
+    for (auto const& key : globalKeys())
+    {
+        auto const origin = loaded_.origin.find(key);
+        if (origin == loaded_.origin.end() || origin->second != ValueOrigin::File)
+        {
+            object.erase(key);
+        }
+    }
+    auto const text = document.serialize();
     auto const path = loaded_.config.configFile;
     auto const temporary = path + ".tmp";
     {
@@ -224,7 +254,9 @@ bool ConfigStore::removeChannel(std::string const& id)
 void ConfigStore::replaceGlobals(std::map<std::string, std::string> const& values, std::set<std::string> const& reset)
 {
     std::lock_guard const lock{mutex_};
-    auto fileValues = globalValues(loaded_.config);
+    // From the file's settings only, so the derived ones are derived again (a reset of
+    // NMOS_REGISTRY_ADDRESS takes NMOS_QUERY_ADDRESS with it unless that one is set itself).
+    auto fileValues = fileGlobals(loaded_);
     for (auto const& key : reset)
     {
         // Back to the default (or the environment): the key and its other name leave the file values.
