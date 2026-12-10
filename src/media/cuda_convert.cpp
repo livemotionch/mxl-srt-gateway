@@ -482,6 +482,49 @@ bool toNv12(std::uint8_t const* v210, int width, int height, bool interlaced, AV
                CUDA_SUCCESS &&
            cu->cuStreamSynchronize(device->stream) == CUDA_SUCCESS;
 }
+
+bool toNv12FromDevice(std::uint64_t v210, std::size_t rowBytes, int width, int height, bool interlaced, AVFrame* frame)
+{
+    AVHWFramesContext const* frames = nullptr;
+    auto const* device = deviceOf(frame, &frames);
+    auto* cu = driver();
+    if (v210 == 0 || device == nullptr || cu == nullptr || frames->sw_format != AV_PIX_FMT_NV12 || frame->width != width || frame->height != height ||
+        rowBytes < v210Stride(width))
+    {
+        return false;
+    }
+    ContextScope const scope(cu, device->cuda_ctx);
+    auto const* k = scope ? kernels(device->cuda_ctx) : nullptr;
+    if (k == nullptr)
+    {
+        return false;
+    }
+    CUdeviceptr src = static_cast<CUdeviceptr>(v210);
+    int pitch = static_cast<int>(rowBytes);
+    CUdeviceptr luma = reinterpret_cast<CUdeviceptr>(frame->data[0]);
+    CUdeviceptr chroma = reinterpret_cast<CUdeviceptr>(frame->data[1]);
+    int lumaPitch = frame->linesize[0];
+    int chromaPitch = frame->linesize[1];
+    int fields = interlaced ? 1 : 0;
+    void* args[] = {&src, &pitch, &width, &height, &fields, &luma, &lumaPitch, &chroma, &chromaPitch};
+    return cu->cuLaunchKernel(k->v210ToNv12, groupBlocks(width), static_cast<unsigned>((height + 1) / 2), 1, kBlock, 1, 1, 0, device->stream, args, nullptr) ==
+               CUDA_SUCCESS &&
+           cu->cuStreamSynchronize(device->stream) == CUDA_SUCCESS;
+}
+
+void* framesContext(AVBufferRef const* framesCtx)
+{
+    if (framesCtx == nullptr)
+    {
+        return nullptr;
+    }
+    auto const* frames = reinterpret_cast<AVHWFramesContext const*>(framesCtx->data);
+    if (frames->format != AV_PIX_FMT_CUDA || frames->device_ctx == nullptr)
+    {
+        return nullptr;
+    }
+    return static_cast<AVCUDADeviceContext const*>(frames->device_ctx->hwctx)->cuda_ctx;
+}
 } // namespace srtgw::cudaconvert
 
 #else
@@ -501,6 +544,16 @@ bool toV210(AVFrame const*, bool, std::vector<std::uint8_t>&)
 bool toNv12(std::uint8_t const*, int, int, bool, AVFrame*)
 {
     return false;
+}
+
+bool toNv12FromDevice(std::uint64_t, std::size_t, int, int, bool, AVFrame*)
+{
+    return false;
+}
+
+void* framesContext(AVBufferRef const*)
+{
+    return nullptr;
 }
 
 class DevicePool

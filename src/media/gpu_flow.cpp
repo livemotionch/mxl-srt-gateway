@@ -1,5 +1,6 @@
 #include "media/gpu_flow.hpp"
 
+#include "media/v210.hpp"
 #include "util/logging.hpp"
 
 #if SRTGW_WITH_CUDA_CONVERT && SRTGW_WITH_MXL
@@ -85,6 +86,66 @@ struct Api
 Api const& api()
 {
     static Api const loaded;
+    return loaded;
+}
+
+
+// The reader side (mxl-encoder), loaded on its own: a gateway with an older libmxl-gpu
+// still fills copies.
+struct ReaderApi
+{
+    decltype(&mxlGpuStatusName) statusName = nullptr;
+    decltype(&mxlGpuCreateReader) createReader = nullptr;
+    decltype(&mxlGpuReaderGetMemory) getMemory = nullptr;
+    decltype(&mxlGpuReaderWaitGrain) waitGrain = nullptr;
+    decltype(&mxlGpuReaderCheckGrain) checkGrain = nullptr;
+    decltype(&mxlGpuReaderWantHost) wantHost = nullptr;
+    decltype(&mxlGpuReleaseReader) releaseReader = nullptr;
+    decltype(&mxlGpuCudaUuid) cudaUuid = nullptr;
+    decltype(&mxlGpuCudaImport) cudaImport = nullptr;
+    decltype(&mxlGpuCudaFree) cudaFree = nullptr;
+    std::string missing;
+    bool ok = false;
+
+    ReaderApi()
+    {
+        void* lib = nullptr;
+        for (char const* name : {"libmxl-gpu.so.0", "libmxl-gpu.so"})
+        {
+            if ((lib = dlopen(name, RTLD_NOW | RTLD_LOCAL)) != nullptr)
+            {
+                break;
+            }
+        }
+        if (lib == nullptr)
+        {
+            missing = "no_libmxl_gpu";
+            return;
+        }
+        auto load = [&](auto& fn, char const* name) {
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(lib, name));
+            if (fn == nullptr && missing.empty())
+            {
+                missing = std::string("libmxl_gpu_without_") + name;
+            }
+        };
+        load(statusName, "mxlGpuStatusName");
+        load(createReader, "mxlGpuCreateReader");
+        load(getMemory, "mxlGpuReaderGetMemory");
+        load(waitGrain, "mxlGpuReaderWaitGrain");
+        load(checkGrain, "mxlGpuReaderCheckGrain");
+        load(wantHost, "mxlGpuReaderWantHost");
+        load(releaseReader, "mxlGpuReleaseReader");
+        load(cudaUuid, "mxlGpuCudaUuid");
+        load(cudaImport, "mxlGpuCudaImport");
+        load(cudaFree, "mxlGpuCudaFree");
+        ok = missing.empty();
+    }
+};
+
+ReaderApi const& readerApi()
+{
+    static ReaderApi const loaded;
     return loaded;
 }
 
@@ -193,6 +254,290 @@ bool gpuflow::available(std::string* why)
         return false;
     }
     return true;
+}
+
+bool gpuflow::readerAvailable(std::string* why)
+{
+    auto const& a = readerApi();
+    if (!a.ok)
+    {
+        if (why != nullptr)
+        {
+            *why = a.missing;
+        }
+        return false;
+    }
+    if (driver() == nullptr || !cudaconvert::available())
+    {
+        if (why != nullptr)
+        {
+            *why = "no_cuda";
+        }
+        return false;
+    }
+    return true;
+}
+
+struct GpuFlowReader::Impl
+{
+    std::string domainPath;
+    std::string flowId;
+    CUcontext context = nullptr;
+    std::uint32_t slots = 0;
+    int ordinal = -1;
+    std::uint8_t uuid[16] = {};
+    mxlGpuReader reader = nullptr;
+    std::string error;
+    // The copy's memory, imported into the context's device.
+    mxlGpuCudaMemory memory = nullptr;
+    std::uint64_t base = 0;
+    std::uint64_t grainSize = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t imports = 0;
+    std::chrono::steady_clock::time_point nextImport{};
+    bool hostWanted = false;
+    bool loggedOtherGpu = false;
+
+    Impl(std::string d, std::string f, CUcontext ctx, std::uint32_t s)
+        : domainPath(std::move(d))
+        , flowId(std::move(f))
+        , context(ctx)
+        , slots(s)
+    {
+        auto const& a = readerApi();
+        auto* cu = driver();
+        if (!a.ok || cu == nullptr)
+        {
+            error = a.ok ? "no_cuda" : a.missing;
+            return;
+        }
+        Scope const scope(cu, context);
+        CUdevice device = 0;
+        if (!scope || cu->cuCtxGetDevice(&device) != CUDA_SUCCESS)
+        {
+            error = "cuda_context";
+            return;
+        }
+        ordinal = static_cast<int>(device);
+        if (a.cudaUuid(ordinal, uuid) != MXL_GPU_OK)
+        {
+            error = "cuda_uuid";
+            return;
+        }
+        std::string const options = slots > 0 ? "{\"slots\": " + std::to_string(slots) + "}" : std::string();
+        auto const status = a.createReader(domainPath.c_str(), flowId.c_str(), uuid, options.empty() ? nullptr : options.c_str(), &reader);
+        if (status != MXL_GPU_OK)
+        {
+            reader = nullptr;
+            error = std::string("reader_") + a.statusName(status);
+            return;
+        }
+        log::info("gpu_flow_reader", {{"flow", flowId}, {"gpu", std::to_string(ordinal)}, {"slots", std::to_string(slots)}});
+    }
+
+    void dropImport()
+    {
+        if (memory != nullptr)
+        {
+            // Every kernel that read it has finished (read() synchronizes).
+            Scope const scope(driver(), context);
+            readerApi().cudaFree(memory);
+            memory = nullptr;
+            base = 0;
+            grainSize = 0;
+        }
+    }
+
+    ~Impl()
+    {
+        dropImport();
+        if (reader != nullptr)
+        {
+            if (hostWanted)
+            {
+                readerApi().wantHost(reader, false);
+            }
+            readerApi().releaseReader(reader);
+        }
+    }
+
+    // The copy's memory: at the start (retried every 500 ms) and after Stale.
+    bool import(gpuinput::Miss* miss)
+    {
+        if (memory != nullptr)
+        {
+            return true;
+        }
+        auto const now = std::chrono::steady_clock::now();
+        if (now < nextImport)
+        {
+            *miss = gpuinput::Miss::NoCopy;
+            return false;
+        }
+        nextImport = now + std::chrono::milliseconds(500);
+        auto const& a = readerApi();
+        mxlGpuMemory m{};
+        auto const status = a.getMemory(reader, &m);
+        if (status != MXL_GPU_OK)
+        {
+            *miss = status == MXL_GPU_ERR_NOT_READY ? gpuinput::Miss::NotReady : gpuinput::Miss::NoCopy;
+            return false;
+        }
+        if (std::memcmp(m.deviceUuid, uuid, sizeof(uuid)) != 0)
+        {
+            ::close(m.fd);
+            if (!loggedOtherGpu)
+            {
+                log::warn("gpu_flow_other_gpu", {{"flow", flowId}, {"gpu", std::to_string(ordinal)}});
+                loggedOtherGpu = true;
+            }
+            *miss = gpuinput::Miss::OtherGpu;
+            return false;
+        }
+        std::uint64_t const size = m.grainSize;
+        std::uint64_t const gen = m.generation;
+        auto* cu = driver();
+        Scope const scope(cu, context);
+        if (!scope)
+        {
+            ::close(m.fd);
+            *miss = gpuinput::Miss::Error;
+            return false;
+        }
+        mxlGpuCudaMemory imported = nullptr;
+        std::uint64_t pointer = 0;
+        auto const done = a.cudaImport(ordinal, &m, &pointer, &imported); // consumes m.fd
+        if (done != MXL_GPU_OK)
+        {
+            log::warn("gpu_flow_import_failed", {{"flow", flowId}, {"status", a.statusName(done)}});
+            *miss = gpuinput::Miss::Error;
+            return false;
+        }
+        memory = imported;
+        base = pointer;
+        grainSize = size;
+        generation = gen;
+        ++imports;
+        log::info("gpu_flow_imported", {{"flow", flowId}, {"generation", std::to_string(gen)}, {"slots", std::to_string(m.slotCount)}});
+        return true;
+    }
+
+    gpuinput::Miss missOf(mxlGpuStatus status)
+    {
+        switch (status)
+        {
+        case MXL_GPU_ERR_NOT_READY:
+            return gpuinput::Miss::NotReady;
+        case MXL_GPU_ERR_TIMEOUT:
+            return gpuinput::Miss::Timeout;
+        case MXL_GPU_ERR_TOO_LATE:
+            return gpuinput::Miss::TooLate;
+        case MXL_GPU_ERR_STALE:
+            return gpuinput::Miss::Stale;
+        case MXL_GPU_ERR_OTHER_GPU:
+            return gpuinput::Miss::OtherGpu;
+        default:
+            return gpuinput::Miss::Error;
+        }
+    }
+
+    bool read(std::uint64_t index, std::uint64_t timeoutNs, int width, int height, AVFrame* frame, gpuinput::Miss* miss)
+    {
+        if (reader == nullptr)
+        {
+            *miss = gpuinput::Miss::NoCopy;
+            return false;
+        }
+        if (!import(miss))
+        {
+            return false;
+        }
+        std::size_t const rowBytes = v210Stride(width);
+        if (grainSize < rowBytes * static_cast<std::size_t>(height))
+        {
+            *miss = gpuinput::Miss::Error;
+            return false;
+        }
+        auto const& a = readerApi();
+        std::uint64_t offset = 0;
+        auto status = a.waitGrain(reader, generation, index, timeoutNs, &offset, nullptr);
+        if (status == MXL_GPU_OK)
+        {
+            if (!cudaconvert::toNv12FromDevice(base + offset, rowBytes, width, height, false, frame))
+            {
+                *miss = gpuinput::Miss::Error;
+                return false;
+            }
+            // The kernel has finished: the frame is valid only if the slot still holds grain `index`.
+            status = a.checkGrain(reader, generation, index);
+            if (status == MXL_GPU_OK)
+            {
+                return true;
+            }
+            *miss = status == MXL_GPU_ERR_STALE ? gpuinput::Miss::Stale : gpuinput::Miss::CheckFailed;
+        }
+        else
+        {
+            *miss = missOf(status);
+        }
+        if (*miss == gpuinput::Miss::Stale)
+        {
+            // A new filler: import its memory on the next grain.
+            dropImport();
+            nextImport = {};
+        }
+        return false;
+    }
+};
+
+GpuFlowReader::GpuFlowReader(std::string domainPath, std::string flowId, void* context, std::uint32_t slots)
+    : impl_(std::make_unique<Impl>(std::move(domainPath), std::move(flowId), static_cast<CUcontext>(context), slots))
+{
+}
+
+GpuFlowReader::~GpuFlowReader() = default;
+
+bool GpuFlowReader::ok() const
+{
+    return impl_->reader != nullptr;
+}
+
+std::string const& GpuFlowReader::error() const
+{
+    return impl_->error;
+}
+
+std::uint32_t GpuFlowReader::slots() const
+{
+    return impl_->slots;
+}
+
+bool GpuFlowReader::read(std::uint64_t index, std::uint64_t timeoutNs, int width, int height, AVFrame* frame, gpuinput::Miss* miss)
+{
+    return impl_->read(index, timeoutNs, width, height, frame, miss);
+}
+
+void GpuFlowReader::wantHost(bool want)
+{
+    if (impl_->reader != nullptr && want != impl_->hostWanted && readerApi().wantHost(impl_->reader, want) == MXL_GPU_OK)
+    {
+        impl_->hostWanted = want;
+    }
+}
+
+int GpuFlowReader::gpu() const
+{
+    return impl_->ordinal;
+}
+
+std::uint64_t GpuFlowReader::imports() const
+{
+    return impl_->imports;
+}
+
+std::uint64_t GpuFlowReader::generation() const
+{
+    return impl_->generation;
 }
 
 struct GpuFlowWriter::Impl
@@ -612,6 +957,69 @@ bool gpuflow::available(std::string* why)
         *why = "not_built";
     }
     return false;
+}
+
+bool gpuflow::readerAvailable(std::string* why)
+{
+    if (why != nullptr)
+    {
+        *why = "not_built";
+    }
+    return false;
+}
+
+struct GpuFlowReader::Impl
+{
+    std::uint32_t slots = 0;
+    std::string error = "not_built";
+};
+
+GpuFlowReader::GpuFlowReader(std::string, std::string, void*, std::uint32_t slots)
+    : impl_(std::make_unique<Impl>())
+{
+    impl_->slots = slots;
+}
+
+GpuFlowReader::~GpuFlowReader() = default;
+
+bool GpuFlowReader::ok() const
+{
+    return false;
+}
+
+std::string const& GpuFlowReader::error() const
+{
+    return impl_->error;
+}
+
+std::uint32_t GpuFlowReader::slots() const
+{
+    return impl_->slots;
+}
+
+bool GpuFlowReader::read(std::uint64_t, std::uint64_t, int, int, AVFrame*, gpuinput::Miss* miss)
+{
+    *miss = gpuinput::Miss::NoCopy;
+    return false;
+}
+
+void GpuFlowReader::wantHost(bool)
+{
+}
+
+int GpuFlowReader::gpu() const
+{
+    return -1;
+}
+
+std::uint64_t GpuFlowReader::imports() const
+{
+    return 0;
+}
+
+std::uint64_t GpuFlowReader::generation() const
+{
+    return 0;
 }
 
 struct GpuFlowWriter::Impl

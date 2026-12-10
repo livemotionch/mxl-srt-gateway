@@ -5,6 +5,7 @@
 #include "media/cuda_convert.hpp"
 #include "media/encode.hpp"
 #include "media/framesync.hpp"
+#include "media/gpu_flow.hpp"
 #include "media/matrix.hpp"
 #include "media/slate.hpp"
 #include "media/v210.hpp"
@@ -352,6 +353,42 @@ void Service::VideoStream::run()
     std::uint64_t index = grainIndexNow(target.rate);
     AVPacket* packet = av_packet_alloc();
 
+    // GPU_FLOWS (Livemotion): with NVENC at the source's raster the grain is converted from the
+    // flow's GPU copy (mxl-gpu) straight into the NVENC frame; a miss reads the host grain for
+    // that frame and asks the writer for host grains until the copy serves again.
+    gpuinput::Eligibility eligible;
+    eligible.mode = svc.settings_.config.gpuFlows;
+    eligible.nvenc = opened.nvenc;
+    eligible.cudaFrames = videoEnc->hw_frames_ctx != nullptr;
+    if (eligible.mode == "auto" && eligible.nvenc && eligible.cudaFrames)
+    {
+        gpuflow::readerAvailable(&eligible.runtimeMissing);
+    }
+    void* const gpuContext = cudaconvert::framesContext(videoEnc->hw_frames_ctx);
+    std::unique_ptr<GpuFlowReader> gpuReader;
+    std::string gpuReaderKey;
+    std::string gpuReaderError;
+    auto nextGpuReader = Clock::time_point{}; // a reader that could not be created: tried again then
+    gpuinput::HostDemand hostDemand;
+    gpuinput::Status input;
+    input.mode = eligible.mode;
+    input.reason = gpuinput::offReason(eligible);
+    AVFrame* gpuHeld = nullptr; // the newest frame converted from the copy (hold / repeat)
+    bool lastFromGpu = false;
+    int gpuErrors = 0; // consecutive Error misses: the GPU read is dropped after 50
+    bool gpuReadFailed = false;
+    auto dropGpuReader = [&] {
+        gpuReader.reset();
+        gpuReaderKey.clear();
+        hostDemand.reset();
+        lastFromGpu = false;
+        av_frame_free(&gpuHeld);
+    };
+    {
+        std::lock_guard const lock{mu};
+        status.input = input;
+    }
+
     auto drain = [&] {
         while (avcodec_receive_packet(videoEnc, packet) >= 0)
         {
@@ -422,12 +459,14 @@ void Service::VideoStream::run()
         std::size_t pictureSize = 0;
         VideoFormat source = target;
         bool live = false;
+        AVFrame* copied = nullptr; // this tick's grain, converted from the GPU copy
         if (key != openRoute)
         {
             reader.close();
             openDomain.reset();
             hold.reset();
             heldValid = false;
+            dropGpuReader();
             openRoute = key;
             openReason = "activation";
             nextOpen = {};
@@ -494,10 +533,90 @@ void Service::VideoStream::run()
                     std::uint64_t const delayNs = frames > index ? 0 : tickNs - grainTimeNs(target.rate, index - frames);
                     std::uint64_t const due = grainIndexAt(source.rate, tickNs - delayNs);
                     std::uint64_t const srcIndex = std::min(due - static_cast<std::uint64_t>(offset), head);
+                    // GPU_FLOWS: the copy first. Interlaced sources (two field grains) and
+                    // sources that are scaled stay on the host grains.
+                    eligible.convertFailed = gpuConvertFailed || gpuReadFailed;
+                    eligible.fieldGrains = fieldGrains;
+                    eligible.sameRaster = source.width == target.width && source.height == target.height && source.interlaced == target.interlaced;
+                    std::string const off = gpuinput::offReason(eligible);
+                    std::uint32_t const slots = gpuinput::wantedSlots(delayFrames.load(), offset);
+                    std::string const gpuKey = openRoute + "#" + std::to_string(reopens) + "#" + std::to_string(slots);
+                    bool const retry = gpuReader && !gpuReader->ok() && tickAt >= nextGpuReader;
+                    if (!off.empty() || gpuKey != gpuReaderKey || retry)
+                    {
+                        if (gpuReader)
+                        {
+                            dropGpuReader();
+                        }
+                        gpuReaderError.clear();
+                        if (off.empty())
+                        {
+                            gpuReader = std::make_unique<GpuFlowReader>(openDomain->path(), route.flowId, gpuContext, slots);
+                            gpuReaderKey = gpuKey;
+                            gpuReaderError = gpuReader->ok() ? "" : gpuReader->error();
+                            if (!gpuReader->ok())
+                            {
+                                log::warn("gpu_flow_reader_failed", {{"stream", "video"}, {"flow", route.flowId}, {"reason", gpuReaderError}});
+                                nextGpuReader = tickAt + std::chrono::seconds(5);
+                            }
+                        }
+                    }
+                    bool fromCopy = false;
+                    std::string hostReason = off;
+                    if (off.empty() && gpuReader && gpuReader->ok())
+                    {
+                        gpuinput::Miss miss = gpuinput::Miss::Error;
+                        copied = av_frame_alloc();
+                        fromCopy = copied != nullptr && av_hwframe_get_buffer(videoEnc->hw_frames_ctx, copied, 0) >= 0 &&
+                                   gpuReader->read(srcIndex, budget(deadlineNs), source.width, source.height, copied, &miss);
+                        if (!fromCopy)
+                        {
+                            av_frame_free(&copied);
+                            gpuinput::countMiss(input, miss);
+                            hostReason = gpuinput::missName(miss);
+                            gpuErrors = miss == gpuinput::Miss::Error ? gpuErrors + 1 : 0;
+                            if (gpuErrors >= 50)
+                            {
+                                log::error("gpu_flow_read_failed", {{"stream", "video"}, {"flow", route.flowId}});
+                                gpuReadFailed = true;
+                            }
+                        }
+                        else
+                        {
+                            gpuErrors = 0;
+                        }
+                        if (hostDemand.update(!fromCopy, static_cast<std::int64_t>(taiNowNs())))
+                        {
+                            gpuReader->wantHost(hostDemand.wanted());
+                            log::info("gpu_flow_want_host", {{"stream", "video"}, {"flow", route.flowId}, {"want", hostDemand.wanted() ? "true" : "false"},
+                                                                {"reason", fromCopy ? "" : hostReason}});
+                        }
+                    }
+                    else if (off.empty() && !gpuReaderError.empty())
+                    {
+                        hostReason = gpuReaderError;
+                    }
                     bool invalid = false;
                     std::uint8_t const* grain = nullptr;
                     std::size_t grainSize = 0;
-                    bool haveGrain = reader.view(fieldGrains ? srcIndex * 2 : srcIndex, budget(deadlineNs), &grain, &grainSize, &invalid) && !invalid;
+                    bool haveGrain = false;
+                    if (fromCopy)
+                    {
+                        live = true;
+                        state = "running";
+                        lastSource = srcIndex;
+                        haveSource = true;
+                        lastFormat = source;
+                        lastWoven = false;
+                        lastFromGpu = true;
+                        av_frame_free(&gpuHeld);
+                        gpuHeld = av_frame_clone(copied);
+                        gpuinput::countGpu(input);
+                    }
+                    else
+                    {
+                        haveGrain = reader.view(fieldGrains ? srcIndex * 2 : srcIndex, budget(deadlineNs), &grain, &grainSize, &invalid) && !invalid;
+                    }
                     if (haveGrain && fieldGrains)
                     {
                         auto const stride = v210Stride(source.width);
@@ -525,8 +644,10 @@ void Service::VideoStream::run()
                         haveSource = true;
                         lastFormat = source;
                         lastWoven = fieldGrains;
+                        lastFromGpu = false;
+                        gpuinput::countHost(input, hostReason);
                     }
-                    else
+                    else if (!fromCopy)
                     {
                         state = "no_signal";
                     }
@@ -543,9 +664,12 @@ void Service::VideoStream::run()
         }
         bool substitute = !live;
         auto const choice = hold.decide(live, static_cast<std::int64_t>(tickNs));
+        // A frame already on the GPU (from the copy): this tick's, or the held one.
+        AVFrame* ready = nullptr;
+        bool const gpuHold = lastFromGpu && gpuHeld != nullptr;
         if (choice == EgressPicture::Repeat || (choice == EgressPicture::Slate && video.loss.then == "hold"))
         {
-            if (!heldValid || heldIndex != lastSource)
+            if (!gpuHold && (!heldValid || heldIndex != lastSource))
             {
                 heldValid = false;
                 std::uint8_t const* last = nullptr;
@@ -565,7 +689,15 @@ void Service::VideoStream::run()
                 heldFormat = lastFormat;
             }
         }
-        if (choice == EgressPicture::Repeat && heldValid)
+        if (choice == EgressPicture::Repeat && gpuHold)
+        {
+            ready = gpuHeld;
+            source = lastFormat;
+            state = "running";
+            substitute = false;
+            ++repeatedFrames;
+        }
+        else if (choice == EgressPicture::Repeat && heldValid)
         {
             picture = held.data();
             pictureSize = held.size();
@@ -577,7 +709,12 @@ void Service::VideoStream::run()
         else if (choice == EgressPicture::Slate)
         {
             substitute = true;
-            if (video.loss.then == "hold" && heldValid)
+            if (video.loss.then == "hold" && gpuHold)
+            {
+                ready = gpuHeld;
+                source = lastFormat;
+            }
+            else if (video.loss.then == "hold" && heldValid)
             {
                 picture = held.data();
                 pictureSize = held.size();
@@ -594,8 +731,9 @@ void Service::VideoStream::run()
         else if (choice == EgressPicture::Source)
         {
             substitute = false;
+            ready = copied;
         }
-        if (picture == nullptr || (pictureSize != v210Size(source.width, source.height) && pictureSize != v210Size(target.width, target.height)))
+        if (ready == nullptr && (picture == nullptr || (pictureSize != v210Size(source.width, source.height) && pictureSize != v210Size(target.width, target.height))))
         {
             auto const& loss = video.loss.then == "slate" ? slate : black;
             picture = loss.data();
@@ -649,7 +787,19 @@ void Service::VideoStream::run()
         AVFrame* frame = av_frame_alloc();
         AVFrame* raw = nullptr;
         bool haveFrame = false;
-        if (gpuInput && sameRaster && !gpuConvertFailed)
+        if (ready != nullptr)
+        {
+            haveFrame = av_frame_ref(frame, ready) >= 0;
+        }
+        if (!haveFrame && picture == nullptr)
+        {
+            auto const& loss = video.loss.then == "slate" ? slate : black;
+            picture = loss.data();
+            pictureSize = loss.size();
+            source = target;
+            substitute = true;
+        }
+        if (!haveFrame && gpuInput && sameRaster && !gpuConvertFailed)
         {
             haveFrame = av_hwframe_get_buffer(videoEnc->hw_frames_ctx, frame, 0) >= 0 && cudaconvert::toNv12(picture, source.width, source.height, source.interlaced, frame);
             if (!haveFrame)
@@ -739,6 +889,18 @@ void Service::VideoStream::run()
         }
         av_frame_free(&frame);
         av_frame_free(&raw);
+        av_frame_free(&copied);
+        if (gpuReader)
+        {
+            input.gpu = gpuReader->gpu();
+            input.imports = gpuReader->imports();
+            input.generation = gpuReader->generation();
+        }
+        input.hostWanted = hostDemand.wanted();
+        if (!gpuReader && input.path != "host")
+        {
+            input.path = "host";
+        }
         {
             std::lock_guard const lock{mu};
             status.state = state;
@@ -753,9 +915,11 @@ void Service::VideoStream::run()
             status.idrFrames = idrFrames;
             status.flowReopens = reopens;
             status.source = live ? source.label() : "";
+            status.input = input;
         }
         ++index;
     }
+    dropGpuReader();
     av_packet_free(&packet);
     avfilter_graph_free(&graph);
     av_frame_free(&yuv);
@@ -1377,7 +1541,7 @@ std::string Service::statusJson() const
                ",\"substitute\":" + (s.substitute ? "true" : "false") + ",\"frames\":" + std::to_string(s.frames) +
                ",\"substitute_frames\":" + std::to_string(s.substituteFrames) + ",\"repeated_frames\":" + std::to_string(s.repeatedFrames) +
                ",\"idr_frames\":" + std::to_string(s.idrFrames) + ",\"source\":" + str(s.source) + ",\"flow_id\":" + str(ids.flow) +
-               ",\"sender_id\":" + str(ids.sender) + "}";
+               ",\"sender_id\":" + str(ids.sender) + ",\"input\":" + gpuinput::statusJson(s.input) + "}";
     }
     else
     {
@@ -1431,6 +1595,7 @@ std::string Service::metrics() const
         out << "mxl_encoder_video_info{codec=\"" << s.codec << "\",hw=\"" << s.codecHw << "\",codec_name=\"" << document_.video->codec << "\"} 1\n";
         auto const rate = targetFormat(*document_.video).rate;
         out << "mxl_encoder_av_delay_ms{stream=\"video\"} " << static_cast<double>(video_->delayFrames.load()) * 1000.0 * rate.den / rate.num << "\n";
+        out << gpuinput::metricsText(s.input);
     }
     else
     {

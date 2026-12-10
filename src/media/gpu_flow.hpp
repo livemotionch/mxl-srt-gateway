@@ -1,6 +1,7 @@
 #pragma once
 
 #include "media/cuda_convert.hpp"
+#include "media/gpu_input.hpp"
 #include "mxl/domain.hpp"
 
 #include <cstddef>
@@ -47,7 +48,43 @@ namespace gpuflow
 {
 // libmxl-gpu.so with every function it needs (loaded once); `why` says what is missing.
 bool available(std::string* why = nullptr);
+// The same for a reader of GPU copies (mxl-encoder): libmxl-gpu's reader functions and CUDA.
+bool readerAvailable(std::string* why = nullptr);
 } // namespace gpuflow
+
+// A reader of one video flow's GPU copy (mxl-encoder, GPU_FLOWS): the grain from the copy's
+// slot straight into a CUDA NV12 frame for NVENC. The rules of lm-mxl-stack's preview
+// (docs/implementation.md §7.1): wait for the grain only until the caller's deadline,
+// convert from the slot, synchronize, then mxlGpuReaderCheckGrain; only a checked grain
+// counts. Anything else is a miss: the caller reads the host grain for that frame. Stale (a
+// new filler) imports the memory again. Used from one thread.
+class GpuFlowReader
+{
+public:
+    // `context`: the CUcontext of NVENC's frames (a primary context); the copy is the one on
+    // that GPU (by UUID). `slots`: the ring asked for (0: the filler's default).
+    GpuFlowReader(std::string domainPath, std::string flowId, void* context, std::uint32_t slots);
+    ~GpuFlowReader();
+    GpuFlowReader(GpuFlowReader const&) = delete;
+    GpuFlowReader& operator=(GpuFlowReader const&) = delete;
+
+    // False when the reader could not be created (`error()` says why).
+    [[nodiscard]] bool ok() const;
+    [[nodiscard]] std::string const& error() const;
+    [[nodiscard]] std::uint32_t slots() const;
+    // Grain `index` (a progressive v210 frame of width × height) into `frame`, a CUDA NV12
+    // frame of `context`. True when converted and checked; else *miss says why.
+    bool read(std::uint64_t index, std::uint64_t timeoutNs, int width, int height, AVFrame* frame, gpuinput::Miss* miss);
+    // mxlGpuReaderWantHost: a writer with on-demand host grains writes them while set.
+    void wantHost(bool want);
+    [[nodiscard]] int gpu() const;
+    [[nodiscard]] std::uint64_t imports() const;
+    [[nodiscard]] std::uint64_t generation() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 // The filler of one video flow's GPU copy (MXL_GPU_WRITER_NATIVE) and of its host grains.
 // Used from the pipeline's clock thread only.

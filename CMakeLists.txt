@@ -33,6 +33,7 @@ set(SRTGW_CORE_SOURCES
     src/media/matrix.cpp
     src/media/v210.cpp
     src/media/slate.cpp
+    src/media/gpu_input.cpp
     src/srt/access.cpp
     src/srt/url.cpp
     src/mxl/domain_files.cpp

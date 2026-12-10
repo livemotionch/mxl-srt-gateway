@@ -4,6 +4,7 @@
 #include "media/adapt.hpp"
 #include "media/format.hpp"
 #include "media/framesync.hpp"
+#include "media/gpu_input.hpp"
 #include "media/matrix.hpp"
 #include "media/slate.hpp"
 #include "media/v210.hpp"
@@ -2520,4 +2521,100 @@ TEST_CASE("GPU_FLOWS and GPU_FLOWS_HOST are owned settings: stored, restart flag
     CHECK(rolledBack.config().gpuFlowsHost == "always");
     std::filesystem::remove_all(dir);
     std::filesystem::remove_all(other);
+}
+
+TEST_CASE("encoder GPU input: why a stream stays on host grains")
+{
+    gpuinput::Eligibility e;
+    e.nvenc = true;
+    e.cudaFrames = true;
+    CHECK(gpuinput::offReason(e).empty());
+    auto with = [&](auto change) {
+        auto copy = e;
+        change(copy);
+        return gpuinput::offReason(copy);
+    };
+    CHECK(with([](auto& x) { x.mode = "off"; }) == "gpu_flows_off");
+    CHECK(with([](auto& x) { x.nvenc = false; }) == "cpu_encoder");
+    CHECK(with([](auto& x) { x.cudaFrames = false; }) == "no_cuda_frames");
+    CHECK(with([](auto& x) { x.runtimeMissing = "no_libmxl_gpu"; }) == "no_libmxl_gpu");
+    CHECK(with([](auto& x) { x.convertFailed = true; }) == "gpu_convert_failed");
+    CHECK(with([](auto& x) { x.fieldGrains = true; }) == "field_grains");
+    CHECK(with([](auto& x) { x.sameRaster = false; }) == "adapt");
+    // The first reason wins: GPU_FLOWS=off before anything about the source.
+    CHECK(with([](auto& x) {
+        x.mode = "off";
+        x.nvenc = false;
+        x.fieldGrains = true;
+    }) == "gpu_flows_off");
+}
+
+TEST_CASE("encoder GPU input: the ring asked for covers video.delay_ms")
+{
+    CHECK(gpuinput::wantedSlots(0, 2) == 0);
+    CHECK(gpuinput::wantedSlots(10, 2) == 0);  // 16 slots hold it
+    CHECK(gpuinput::wantedSlots(11, 2) == 17);
+    CHECK(gpuinput::wantedSlots(25, 2) == 31);
+    CHECK(gpuinput::wantedSlots(500, 2) == 64); // at most 64; deeper delays fall back (too_late)
+    CHECK(gpuinput::wantedSlots(-3, 2) == 0);
+}
+
+TEST_CASE("encoder GPU input: host grains are asked for only while falling back")
+{
+    gpuinput::HostDemand demand(2000);
+    CHECK_FALSE(demand.wanted());
+    CHECK_FALSE(demand.update(false, 100)); // the copy serves: nothing asked
+    CHECK_FALSE(demand.wanted());
+    CHECK(demand.update(true, 200)); // a miss: ask
+    CHECK(demand.wanted());
+    CHECK_FALSE(demand.update(false, 1000));
+    CHECK(demand.wanted()); // still within the hold
+    CHECK_FALSE(demand.update(true, 1500)); // another miss restarts the hold
+    CHECK_FALSE(demand.update(false, 3400));
+    CHECK(demand.wanted());
+    CHECK(demand.update(false, 3500)); // 2000 after the last miss: dropped
+    CHECK_FALSE(demand.wanted());
+    CHECK(demand.update(true, 4000));
+    demand.reset();
+    CHECK_FALSE(demand.wanted());
+}
+
+TEST_CASE("encoder GPU input: counters, status JSON and metrics")
+{
+    gpuinput::Status s;
+    CHECK(s.path == "host");
+    gpuinput::countGpu(s);
+    gpuinput::countGpu(s);
+    CHECK(s.path == "gpu");
+    CHECK(s.reason.empty());
+    gpuinput::countMiss(s, gpuinput::Miss::Timeout);
+    gpuinput::countMiss(s, gpuinput::Miss::Timeout);
+    gpuinput::countMiss(s, gpuinput::Miss::CheckFailed);
+    gpuinput::countHost(s, gpuinput::missName(gpuinput::Miss::CheckFailed));
+    CHECK(s.path == "host");
+    CHECK(s.reason == "check_failed");
+    s.gpu = 0;
+    s.hostWanted = true;
+    s.imports = 1;
+    s.generation = 3;
+    auto const json = gpuinput::statusJson(s);
+    CHECK(json ==
+          "{\"gpu_flows\":\"auto\",\"path\":\"host\",\"reason\":\"check_failed\",\"gpu\":0,\"host_wanted\":true,\"gpu_frames\":2,\"host_frames\":1,"
+          "\"imports\":1,\"generation\":3,\"fallbacks\":{\"no_copy\":0,\"not_ready\":0,\"timeout\":2,\"too_late\":0,\"stale\":0,\"check_failed\":1,"
+          "\"other_gpu\":0,\"error\":0}}");
+    picojson::value parsed;
+    CHECK(picojson::parse(parsed, json).empty());
+    auto const text = gpuinput::metricsText(s);
+    CHECK(text.find("mxl_encoder_video_input_gpu 0\n") != std::string::npos);
+    CHECK(text.find("mxl_encoder_video_input_info{path=\"host\",reason=\"check_failed\",gpu_flows=\"auto\"} 1\n") != std::string::npos);
+    CHECK(text.find("mxl_encoder_video_input_frames_total{path=\"gpu\"} 2\n") != std::string::npos);
+    CHECK(text.find("mxl_encoder_video_input_frames_total{path=\"host\"} 1\n") != std::string::npos);
+    CHECK(text.find("mxl_encoder_video_gpu_fallbacks_total{reason=\"timeout\"} 2\n") != std::string::npos);
+    CHECK(text.find("mxl_encoder_video_gpu_fallbacks_total{reason=\"check_failed\"} 1\n") != std::string::npos);
+    CHECK(text.find("mxl_encoder_video_gpu_imports_total 1\n") != std::string::npos);
+    CHECK(text.find("mxl_encoder_video_gpu_host_wanted 1\n") != std::string::npos);
+    for (int i = 0; i < gpuinput::kMisses; ++i)
+    {
+        CHECK(text.find(std::string("reason=\"") + gpuinput::missName(static_cast<gpuinput::Miss>(i)) + "\"") != std::string::npos);
+    }
 }

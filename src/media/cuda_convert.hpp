@@ -51,4 +51,12 @@ bool download(DeviceV210 const& picture, std::vector<std::uint8_t>& out);
 // Packed v210 in host memory into `frame`, a CUDA NV12 frame from an
 // AVHWFramesContext (for NVENC). Returns when the frame is written.
 bool toNv12(std::uint8_t const* v210, int width, int height, bool interlaced, AVFrame* frame);
+
+// The same from a v210 picture already in device memory (a GPU copy's slot, GPU_FLOWS in
+// mxl-encoder), rows `rowBytes` apart, in the frame's CUDA context: no upload. Returns when
+// the kernel has finished (the caller then checks the slot still held the grain).
+bool toNv12FromDevice(std::uint64_t v210, std::size_t rowBytes, int width, int height, bool interlaced, AVFrame* frame);
+
+// The CUcontext of a CUDA AVHWFramesContext (NVENC's frames), null when it is none.
+void* framesContext(AVBufferRef const* framesCtx);
 } // namespace srtgw::cudaconvert

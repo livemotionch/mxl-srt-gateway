@@ -6,6 +6,7 @@
 #include "config/config.hpp"
 #include "encoder/document.hpp"
 #include "media/engine.hpp"
+#include "media/gpu_input.hpp"
 #include "mxl/domain.hpp"
 
 #include <atomic>
@@ -67,6 +68,7 @@ struct VideoStatus
     std::uint64_t bytes = 0;
     std::uint64_t flowReopens = 0;
     std::string source; // the source raster seen
+    gpuinput::Status input; // GPU_FLOWS: the video from the flow's GPU copy or its host grains
 };
 
 struct AudioStatus

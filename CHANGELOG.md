@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1-lm.6
+
+### Features
+
+- **`mxl-encoder` reads the video from the flow's GPU copy (`GPU_FLOWS`, default `auto`).** When the video encodes on NVENC with CUDA frames at the source's raster, each grain is converted from the copy's slot (mxl-gpu 0.2, on NVENC's GPU by UUID) straight into the NVENC NV12 frame: no host read and no upload. The rules of lm-mxl-stack's preview reader: wait for the grain only until the tick's deadline, convert, synchronize, `mxlGpuReaderCheckGrain`, encode only a checked frame; any miss (`no_copy`, `not_ready`, `timeout`, `too_late`, `stale`, `check_failed`, `other_gpu`, `error`) reads the host grain for that frame, and `stale` imports the memory again. The encoder holds no host demand while the copy serves and asks for host grains (`mxlGpuReaderWantHost`) only from a miss until 2 s without one, so sources with `GPU_FLOWS_HOST=on-demand` stay GPU-only while only encoders read them. Interlaced sources (field grains) and scaled sources stay on host grains. `GPU_FLOWS=off`, a CPU encoder, or no libmxl-gpu/CUDA: as 1.5.1-lm.5 (README, "GPU copies in mxl-encoder").
+- `GET /api/v1/status` `video.input` (`path` gpu|host, `reason`, `gpu`, `host_wanted`, `gpu_frames`, `host_frames`, `imports`, `generation`, `fallbacks` by reason); metrics `mxl_encoder_video_input_gpu`, `mxl_encoder_video_input_info{path,reason,gpu_flows}`, `mxl_encoder_video_input_frames_total{path}`, `mxl_encoder_video_gpu_fallbacks_total{reason}`, `mxl_encoder_video_gpu_imports_total`, `mxl_encoder_video_gpu_host_wanted`.
+- The gateway itself is unchanged; it is released with the encoder under the same version.
+
 ## 1.5.1-lm.5
 
 The gateway follows the settings ownership model of Livemotion's stack: it stores the settings it owns, and its export and import carry only those.

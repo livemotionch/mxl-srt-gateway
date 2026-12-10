@@ -530,6 +530,7 @@ Environment (the gateway's names where they exist): `NMOS_*`, `MXL_DOMAIN_SCAN_P
 | `ENCODER_CONFIG_JSON` | The encoder document at start. Without it, the last `PUT` (saved as `STATE_DIR/encoder.json`), else no streams. |
 | `ENCODER_NAME` | The name in labels (`"<name> video"`, `"<name> audio <track id>"`); the document's `name` when unset. |
 | `ENCODER` | `auto` \| `nvenc` \| `cpu`: what a document's `video.encoder: auto` uses. |
+| `GPU_FLOWS` | `auto` (default) \| `off`: read the video from the flow's GPU copy when it encodes on NVENC (below). From the environment (the encoder has no settings file). |
 | `NMOS_SEED` | Seed of every id. Default `<host id>-enc-<name>`. |
 | `ENCODER_NMOS=off` | Tests: no NMOS node. |
 | `ENCODER_TEST_VIDEO_FLOW` | Tests: `<domain id>/<flow id>`, the video receiver's flow without IS-05. |
@@ -578,6 +579,52 @@ flow_id, sender_id, substitute, …}]`), `GET /api/v1/info`, `GET /metrics` (`mx
 `video_idr_total`, `audio_aus_total{track}`, `audio_bitrate_bps{track}`,
 `audio_substitute{track}`, `write_errors_total{stream}`, `av_delay_ms{stream}` (`video`,
 `audio:<track id>`: the applied read delay), process).
+
+### GPU copies in mxl-encoder (`GPU_FLOWS`, Livemotion)
+
+With `GPU_FLOWS=auto` (the default) the video stream reads its flow's GPU copy
+([mxl-gpu](https://github.com/livemotionch/mxl-gpu) 0.2, `libmxl-gpu.so` in the image)
+instead of its host (RAM) grains when it encodes on NVENC with CUDA frames and the source
+has the target's raster (no scaling, progressive). A reader of the copy on NVENC's GPU
+(the CUDA device of the encoder's frames, by UUID; the same primary context) imports the
+copy's memory; per output frame it
+
+1. waits for the grain in the copy until the tick's deadline (half a frame after the tick,
+   as for the host grain);
+2. converts it from the slot straight into the NVENC NV12 frame (`v210ToNv12`, the kernel
+   of the host path, device to device: no host read, no upload);
+3. synchronizes, then `mxlGpuReaderCheckGrain`: only a checked frame is encoded.
+
+Anything else is a miss, counted by reason: `no_copy` (no memory imported yet),
+`not_ready` (no filler, stale heartbeat), `timeout`, `too_late` (the slot holds a newer
+grain), `stale` (a new filler: the memory is imported again), `check_failed`,
+`other_gpu`, `error`. The frame then reads the host grain as before, so a frame is never
+skipped and never unchecked. The encoder holds no host demand while the copy serves;
+from a miss it asks for host grains (`mxlGpuReaderWantHost`) until 2 s pass without a miss,
+so a writer with `GPU_FLOWS_HOST=on-demand` (the gateway's ingest; the vision mixer, replay,
+playout when they write GPU-only) writes RAM grains only then. The head and the format still
+come from the host flow; its grains committed invalid are normal and not read while the copy
+has the grain. A missed grain whose host grain is invalid too (the writer had not seen the
+demand yet) is a lost grain: the last frame is repeated (`loss.hold_ms`), from the GPU. 50
+`error` misses in a row drop the GPU read for the stream (`gpu_flow_read_failed`). A
+`video.delay_ms` deeper than 16 slots asks for a deeper ring (`{"slots": N}`, delay + 6, up to 64).
+
+Stays on host grains (with the reason): `gpu_flows_off`, `cpu_encoder` (libx264/libx265),
+`no_cuda_frames`, `no_libmxl_gpu` / `no_cuda` (runtime missing), `gpu_convert_failed`,
+`field_grains` (interlaced sources: two field grains per frame, woven on the CPU),
+`adapt` (another raster or scan: scaled/deinterlaced on the CPU), `reader_<status>` (the
+reader could not be created; tried again after 5 s).
+
+`GET /api/v1/status` has `video.input`: `gpu_flows`, `path` (`gpu` | `host`: where the newest
+grain came from), `reason` (when `host`: one above, or the newest miss), `gpu` (CUDA
+ordinal), `host_wanted`, `gpu_frames`, `host_frames`, `imports`, `generation` and
+`fallbacks` (by reason). `/metrics`: `mxl_encoder_video_input_gpu` (1 on the copy),
+`mxl_encoder_video_input_info{path,reason,gpu_flows}`,
+`mxl_encoder_video_input_frames_total{path="gpu"|"host"}`,
+`mxl_encoder_video_gpu_fallbacks_total{reason}`, `mxl_encoder_video_gpu_imports_total`,
+`mxl_encoder_video_gpu_host_wanted`. Logs: `gpu_flow_reader`, `gpu_flow_imported`,
+`gpu_flow_want_host`, `gpu_flow_other_gpu`, `gpu_flow_import_failed`,
+`gpu_flow_reader_failed`, `gpu_flow_read_failed`.
 
 NMOS: receivers `"<name> video"` (v210) and `"<name> audio 1…16"`; per stream a source, a coded
 flow (`video/H264`|`video/H265`, `audio/mpeg4-generic`|`audio/MPA`|`audio/smpte302m`, `bit_rate`

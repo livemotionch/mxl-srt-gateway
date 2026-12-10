@@ -196,6 +196,15 @@ runtime (only that channel reconnects). Rendezvous mode is optional.
   bytes are those of the NVDEC path without GPU copies. Without NVDEC, libmxl-gpu
   or CUDA, or with `off`, the ingest writes its host flow as before (README, "GPU
   copies").
+- `mxl-encoder` reads GPU copies (Livemotion, 1.5.1-lm.6, its `GPU_FLOWS=auto|off`
+  from the environment): when its video encodes on NVENC with CUDA frames at the
+  source's raster (progressive, no scaling), each grain is converted from the
+  copy's slot on NVENC's GPU straight into the NV12 frame (wait until the tick's
+  deadline, convert, synchronize, `mxlGpuReaderCheckGrain`); any miss reads the
+  host grain for that frame and asks for host grains (`mxlGpuReaderWantHost`)
+  until 2 s pass without a miss. It holds no host demand while the copy serves,
+  so a GPU-only source read only by encoders stays GPU-only (README,
+  "mxl-encoder", "GPU copies").
 
 ### 5.3 Target format and adaptation
 
