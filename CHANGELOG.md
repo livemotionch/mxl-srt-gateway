@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.1-lm.7
+
+### Features
+
+- **`mxl-encoder`: updates without interruption (the handover of Livemotion's stack, `docs/function-handover.md` there).** A new version started with `LM_HANDOVER=standby` next to the running one (the same `NMOS_SEED`, output domain and `STATE_DIR`, ports of its own) opens the same encoded flows, writes, registers and saves nothing, refuses control (`503`, `Retry-After: 1`) and encodes nothing until it is loaded. `POST /api/v1/handover/freeze` on the running one answers its snapshot (the document and the receivers' IS-05 activations, sender ids included); `load` applies it in the standby (`422` when a flow exists with another definition), which then encodes without writing (warm, `ready` after 10 video and 5 audio frames per track). At grain `at` the old one writes the AUs of the frames below `at`, the new one those from `at`; `register` starts the new one's NMOS node with its receivers showing the activations, so the stack does not connect them again. `abort` undoes either side. The state machine, routes and control guard are the vendored [mxl-handover](https://github.com/livemotionch/mxl-handover) C++ header `v0.2.0` (`third_party/mxl_handover/`, unchanged).
+- The switch is one stream for every reader: the new side's first frame is forced an IDR with its parameter sets (the old side's last GOP is cut short; with B-frames the old side's last frame is forced a P); an audio AU belongs to the grain its PTS falls in; each flow's first new AU waits until the old side committed its last one (it reads the flow to its head, 500 ms at most; log `coded_flow_follow`) and continues its sequence numbers without the discontinuity flag. Readers (SRT outputs, the recorder) see no gap, no resync, no discontinuity, timestamps one frame apart throughout.
+- `GET /api/v1/status` has `handover` (the phase).
+- `tests/integration/handover.sh` (and CI): two encoders on libmxl, a trial that is aborted, then a handover at 720p50 with H.264, AAC, MP2 and 302M; every AU of every flow is read through the switch and checked (sequence numbers, PTS steps, an IDR at the switch, decoding, FFmpeg with `-err_detect explode` on the dumps, a moving bar one step per frame, the decoded AAC and MP2 against the written sines). `mxl-srt-flow-writer` writes that source with `tone`.
+
+### Changes
+
+- **The audio is framed at multiples of the codec's frame size from the TAI epoch** (AAC 1024, MP2 1152 samples; 302M per tick as before): at start, and when the queue starts again after skipped ticks, up to one frame of samples is left out so the first frame starts on such a sample. Two encoders of the same audio therefore cut the same frames (the handover's switch at a frame boundary). The AUs' PTS stay those of their first sample.
+
 ## 1.5.1-lm.6
 
 ### Features

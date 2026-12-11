@@ -39,6 +39,7 @@
 #include "nmos/node_server.h"
 #include "nmos/resources.h"
 #include "nmos/server.h"
+#include "nmos/tai.h"
 #include "nmos/settings.h"
 #include "nmos/transfer_characteristic.h"
 #include "nmos/transport.h"
@@ -292,6 +293,10 @@ void EncoderNode::start()
                                 route.flowId = su(params.at(U("mxl_flow_id")).as_string());
                             }
                         }
+                        if (active.has_field(U("sender_id")) && active.at(U("sender_id")).is_string())
+                        {
+                            route.senderId = su(active.at(U("sender_id")).as_string());
+                        }
                         auto& svc = impl_->service;
                         int receiver = -1;
                         if (id == svc.ids().videoReceiver)
@@ -349,7 +354,7 @@ void EncoderNode::start()
                     // Receivers: their labels follow the encoder name.
                     if (receiverName != document.name)
                     {
-                        auto upsertReceiver = [&](std::string const& id, std::string const& text, bool video) {
+                        auto upsertReceiver = [&](std::string const& id, std::string const& text, bool video, int index) {
                             if (nmos::find_resource(nodeModel.node_resources, us(id)) != nodeModel.node_resources.end())
                             {
                                 nmos::modify_resource(nodeModel.node_resources, us(id), [&](nmos::resource& resource) {
@@ -365,15 +370,30 @@ void EncoderNode::start()
                             label(receiver, text);
                             tagGroup(receiver, document.name, video ? "Video in" : "Audio in " + text.substr(text.rfind(' ') + 1));
                             tag(receiver, "urn:x-lm:internal", {"true"});
+                            // A receiver the service reads already (activated before a handover:
+                            // the old version's IS-05 state, from its snapshot) shows it.
+                            auto const route = svc.route(index);
+                            bool const restored = route.active && !route.flowId.empty();
+                            if (restored && !route.senderId.empty())
+                            {
+                                nmos::set_resource_subscription(receiver, true, us(route.senderId), nmos::tai_now());
+                            }
                             nmos::insert_resource(nodeModel.node_resources, std::move(receiver));
                             auto connection = nmos::make_connection_mxl_receiver(us(id), {});
-                            connection.data[U("active")][U("master_enable")] = web::json::value::boolean(false);
+                            connection.data[U("active")][U("master_enable")] = web::json::value::boolean(restored);
+                            if (restored)
+                            {
+                                connection.data[U("active")][U("sender_id")] =
+                                    route.senderId.empty() ? web::json::value::null() : web::json::value::string(us(route.senderId));
+                                connection.data[U("active")][U("transport_params")][0][U("mxl_domain_id")] = web::json::value::string(us(route.domainId));
+                                connection.data[U("active")][U("transport_params")][0][U("mxl_flow_id")] = web::json::value::string(us(route.flowId));
+                            }
                             nmos::insert_resource(nodeModel.connection_resources, std::move(connection));
                         };
-                        upsertReceiver(ids.videoReceiver, document.name + " video", true);
+                        upsertReceiver(ids.videoReceiver, document.name + " video", true, 0);
                         for (int n = 1; n <= kAudioReceivers; ++n)
                         {
-                            upsertReceiver(ids.audioReceiver(n), document.name + " audio " + std::to_string(n), false);
+                            upsertReceiver(ids.audioReceiver(n), document.name + " audio " + std::to_string(n), false, n);
                         }
                         receiverName = document.name;
                     }

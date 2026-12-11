@@ -205,6 +205,19 @@ runtime (only that channel reconnects). Rendezvous mode is optional.
   until 2 s pass without a miss. It holds no host demand while the copy serves,
   so a GPU-only source read only by encoders stays GPU-only (README,
   "mxl-encoder", "GPU copies").
+- `mxl-encoder` updates without interruption (Livemotion, 1.5.1-lm.7; lm-mxl-stack
+  `docs/function-handover.md`, the vendored mxl-handover C++ header v0.2.0): started
+  with `LM_HANDOVER=standby` while another process writes its flows, it opens them,
+  writes, registers and saves nothing, refuses control and encodes nothing until it
+  loads the running one's snapshot (the document and the receivers' IS-05
+  activations); then it encodes without writing (warm). At grain `at` the old one
+  writes the AUs of the frames below `at`, the new one those from `at` (an audio AU by
+  the grain its PTS falls in; audio framed at multiples of the codec's frame size from
+  the TAI epoch, so both sides' AUs coincide). The new side's first frame is an IDR
+  with its parameter sets; with B-frames the old side's last frame is a P. Each flow's
+  first new AU waits (500 ms at most) until the old side committed its last one and
+  continues its sequence numbers without the discontinuity flag: readers see one
+  stream (README, "mxl-encoder", "Updates without interruption").
 
 ### 5.3 Target format and adaptation
 

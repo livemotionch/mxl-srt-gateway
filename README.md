@@ -532,6 +532,7 @@ Environment (the gateway's names where they exist): `NMOS_*`, `MXL_DOMAIN_SCAN_P
 | `ENCODER` | `auto` \| `nvenc` \| `cpu`: what a document's `video.encoder: auto` uses. |
 | `GPU_FLOWS` | `auto` (default) \| `off`: read the video from the flow's GPU copy when it encodes on NVENC (below). From the environment (the encoder has no settings file). |
 | `NMOS_SEED` | Seed of every id. Default `<host id>-enc-<name>`. |
+| `LM_HANDOVER=standby` | Start as the standby of a handover (below) when another process writes the flows; else active. |
 | `ENCODER_NMOS=off` | Tests: no NMOS node. |
 | `ENCODER_TEST_VIDEO_FLOW` | Tests: `<domain id>/<flow id>`, the video receiver's flow without IS-05. |
 | `ENCODER_TEST_AUDIO_FLOWS` | Tests: `<domain id>/<flow id>[,…]`, audio receivers 1, 2, … without IS-05. |
@@ -571,7 +572,8 @@ HEVC `main10` (the encoder feeds 8-bit 4:2:0), H.264 `baseline` with B-frames or
 a level that is not like `4.2`. Layouts: `mono`, `stereo`, `5.1` (AAC),
 `mono`, `stereo` (MP2), `302m-2|4|6|8` (302M). A missing key takes the gateway's egress default.
 
-Other routes: `GET /livez`, `GET /readyz`, `GET /api/v1/status` (`video {state, fps,
+Other routes: `GET /livez`, `GET /readyz`, the handover's under `/api/v1/handover` (below),
+`GET /api/v1/status` (`handover`, `video {state, fps,
 bitrate_bps, codec_hw, codec_delay_ms, substitute, flow_id, sender_id, …}`, `audio [{id, state,
 flow_id, sender_id, substitute, …}]`), `GET /api/v1/info`, `GET /metrics` (`mxl_encoder_*`:
 `video_state`, `video_fps`, `video_bitrate_bps`, `codec_delay_ms`, `video_frames_total`,
@@ -579,6 +581,53 @@ flow_id, sender_id, substitute, …}]`), `GET /api/v1/info`, `GET /metrics` (`mx
 `video_idr_total`, `audio_aus_total{track}`, `audio_bitrate_bps{track}`,
 `audio_substitute{track}`, `write_errors_total{stream}`, `av_delay_ms{stream}` (`video`,
 `audio:<track id>`: the applied read delay), process).
+
+### Updates without interruption in mxl-encoder (the handover, Livemotion)
+
+`lm-mxl-stack` moves a running encoder to another version without a missing AU
+(`docs/function-handover.md` there; catalog `handover`). The new version starts next to the
+running one as a **standby**: `LM_HANDOVER=standby`, the same `NMOS_SEED`, output domain and
+`STATE_DIR`, a `WEB_PORT`/`NMOS_PORT` of its own. The state machine, the start-up check, the
+routes under `/api/v1/handover` and the control guard are the vendored
+[mxl-handover](https://github.com/livemotionch/mxl-handover) C++ header
+(`third_party/mxl_handover/mxl_handover.hpp`, tag `v0.2.0`, unchanged).
+
+- **Standby.** It opens its encoded flows (the same ones: MXL lets several writers hold a flow;
+  one of another definition is not removed but refused), registers nothing in NMOS (its node
+  does not start), saves nothing, answers `503` with `Retry-After: 1` to everything but a
+  `GET` and the handover, and encodes nothing until it is loaded. It starts active instead when
+  no other process writes its first flow (the video, else the first track), so a later
+  restart of that container does not wait for a handover.
+- **Snapshot** (`POST /api/v1/handover/freeze` on the running one, under the lock of
+  `PUT /api/v1/config`): `{"format": "mxl-encoder-handover", "version": 1, "document": {the
+  encoder document}, "routes": [{"receiver": 0…16, "active", "domain_id", "flow_id",
+  "sender_id"}]}`, the receivers' IS-05 activations. `load` refuses (`422`) a document whose
+  flows exist with another definition, applies the document and the routes, and the standby
+  encodes every frame and audio frame from then on without writing them (warm). It is `ready`
+  once the video sent 10 frames and every track 5 audio frames to their encoders. Nothing ever
+  moves in an encoder: `busy` is always false.
+- **The switch at grain `at`** (output ticks of the video, 25 fps without video; `index` and
+  `grain_rate` in `GET /api/v1/handover`): the running one writes the AUs of the frames below
+  `at`, the new one those from `at`. An audio AU belongs to the grain its PTS falls in. Both
+  sides frame the audio at multiples of the codec's frame size from the TAI epoch (AAC 1024,
+  MP2 1152 samples; 302M per tick, as before), so their AUs have the same PTS and the switch is
+  at a frame boundary: none twice, none missing. The new side's first frame is forced an IDR
+  (with SPS/PPS; its GOP restarts there, the old one's last GOP is cut short). With B-frames the
+  old side's last frame is forced a P, so nothing it writes refers to a frame it does not
+  write. The new side's first AU of each flow waits until the old side committed its last one
+  (it reads the flow up to the head; at most 500 ms) and continues its sequence numbers,
+  without the discontinuity flag: readers see one stream, no gap, no resync, timestamps one
+  frame apart throughout (`coded_flow_follow` in the log: `followed` or `timeout`).
+- **After.** The old one stops; it never saved its state, removes no flow and deregisters as
+  usual. `POST /api/v1/handover/register` starts the new one's NMOS node; its receivers show
+  the activations from the snapshot (`subscription` and IS-05 `active`), so the stack does not
+  connect them again. `abort`: the running one writes again (its first frame written is an
+  IDR, after one sequence number left out, so readers resync there); a standby goes back to
+  waiting for a load.
+
+`GET /api/v1/status` has `handover` (the phase). `tests/integration/handover.sh` runs two
+encoders on libmxl through a trial that is aborted and a handover and checks every encoded
+flow through the switch.
 
 ### GPU copies in mxl-encoder (`GPU_FLOWS`, Livemotion)
 

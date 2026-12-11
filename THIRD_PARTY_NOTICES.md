@@ -20,6 +20,7 @@ Other components, under their own licences:
 | nmos-cpp `fe30384` | Apache-2.0 | IS-04 / IS-05 node |
 | Vue 3, Vite | MIT | admin UI, compiled in, no CDN |
 | mxl-gpu `v0.2.0` | MIT | GPU copies of MXL flows: `third_party/mxl-gpu/gpu.h` (its C API header), `libmxl-gpu.so` built in the image and loaded at run time |
+| mxl-handover C++ `v0.2.0` | MIT OR Apache-2.0 | updates without interruption (the handover) in `mxl-encoder`: `third_party/mxl_handover/mxl_handover.hpp`, unchanged from [livemotionch/mxl-handover](https://github.com/livemotionch/mxl-handover) tag `v0.2.0` (`cpp/include/`) |
 | doctest | MIT | `third_party/doctest` |
 | picojson | BSD-2-Clause | `third_party/picojson`, config JSON |
 

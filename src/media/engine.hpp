@@ -110,6 +110,8 @@ struct FlowRoute
     std::string domainId;
     std::string flowId;
     bool mirror = false;
+    // mxl-encoder: the sender of the IS-05 activation (restored with a handover).
+    std::string senderId;
     // Counts activations: a new one opens the flow again even with the same flow id.
     std::uint64_t generation = 0;
 };

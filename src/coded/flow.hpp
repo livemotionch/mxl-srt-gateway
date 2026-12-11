@@ -7,6 +7,7 @@
 #include "mxl/domain.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -27,7 +28,9 @@ struct WriterStats
 class Writer
 {
 public:
-    Writer(MxlDomain& domain, FlowSpec spec, std::string dit);
+    // `takeOver`: a handover standby (LM_HANDOVER): the flow is another process's until the switch;
+    // it is never removed, and one of another definition is an error (the standby can't write it).
+    Writer(MxlDomain& domain, FlowSpec spec, std::string dit, bool takeOver = false);
     ~Writer();
     Writer(Writer const&) = delete;
     Writer& operator=(Writer const&) = delete;
@@ -39,6 +42,18 @@ public:
     // Tests: leaves `count` sequence numbers out (a gap readers must see).
     void skipSequence(std::uint32_t count) { sequence_ += count; }
 
+    // Handover (the new side): the next AUs wait until the process that wrote the flow until now
+    // has committed its last one, the AU at `predecessorDts` (MXL timestamp; 0: unknown, then
+    // one at most 100 ms before the first waiting AU), or for `timeoutMs`. They then follow it:
+    // their sequence numbers continue its own, without the discontinuity flag, so readers see
+    // one stream. Two writers never commit at once.
+    void follow(std::uint64_t predecessorDts, int timeoutMs = 500);
+    // AUs waiting for the predecessor (follow); also flushes them once it is done or timed out.
+    bool following();
+    [[nodiscard]] bool waiting() const { return following_; }
+    // How the last follow ended: "" (none), "waiting", "followed", "timeout".
+    [[nodiscard]] std::string followResult() const;
+
     [[nodiscard]] std::string const& flowId() const { return spec_.id; }
     [[nodiscard]] std::string const& definition() const { return definition_; }
     [[nodiscard]] std::uint32_t nextSequence() const { return sequence_; }
@@ -47,6 +62,17 @@ public:
     [[nodiscard]] std::uint32_t eventCount() const { return eventCount_; }
 
 private:
+    struct Pending
+    {
+        std::int64_t ptsNs;
+        std::uint64_t dtsNs;
+        std::uint16_t flags;
+        std::vector<std::uint8_t> data;
+    };
+    bool commit(std::int64_t ptsNs, std::uint64_t dtsNs, std::uint16_t flags, std::uint8_t const* data, std::size_t size);
+    // Reads the flow up to its head: the last complete AU's timestamp and sequence number.
+    bool predecessorDone(std::uint64_t firstDts);
+
     MxlDomain& domain_;
     FlowSpec spec_;
     std::string dit_;
@@ -58,6 +84,22 @@ private:
     std::uint32_t eventCount_ = 0;
     std::uint32_t sequence_ = 0;
     std::uint64_t lastTimestamp_ = 0;
+    bool continued_ = false; // follows another writer: no discontinuity flag on the first AU
+    // follow(): the AUs held back, what the predecessor's last AU must reach, until when.
+    bool following_ = false;
+    std::uint64_t predecessorDts_ = 0;
+    std::chrono::steady_clock::time_point followUntil_;
+    std::vector<Pending> pending_;
+    std::string followResult_;
+#if SRTGW_WITH_MXL
+    mxlInstance followInstance_ = nullptr;
+    mxlFlowReader followReader_ = nullptr;
+#endif
+    bool seenComplete_ = false;
+    std::uint64_t lastCompleteDts_ = 0;
+    std::uint32_t lastCompleteSeq_ = 0;
+    AuHeader openHeader_;
+    bool openAu_ = false;
     std::vector<std::uint8_t> scratch_;
     std::atomic<std::uint64_t> aus_{0};
     std::atomic<std::uint64_t> bytes_{0};

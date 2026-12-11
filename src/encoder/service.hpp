@@ -3,11 +3,14 @@
 // mxl-encoder: reads raw MXL flows (one video receiver, up to 16 audio receivers), encodes them
 // once and writes one encoded flow per stream (docs/encoded-flows-contract.md §1, §3).
 
+#include "coded/au.hpp"
 #include "config/config.hpp"
 #include "encoder/document.hpp"
 #include "media/engine.hpp"
 #include "media/gpu_input.hpp"
 #include "mxl/domain.hpp"
+
+#include "mxl_handover/mxl_handover.hpp"
 
 #include <atomic>
 #include <functional>
@@ -85,6 +88,13 @@ struct AudioStatus
     double bitrateBps = 0;
 };
 
+// The output flows of a document: spec and data item type per stream.
+struct StreamFlow
+{
+    coded::FlowSpec spec;
+    std::string dit;
+};
+
 class Service
 {
 public:
@@ -105,6 +115,38 @@ public:
     // IS-05 activations of the raw receivers. `audio` 0 is the video receiver, else 1…16.
     void setRoute(int receiver, FlowRoute route);
     [[nodiscard]] FlowRoute route(int receiver) const;
+
+    // Updates without interruption (third_party/mxl_handover, lm-mxl-stack
+    // docs/function-handover.md): which grains this process writes. Set before start().
+    void setHandover(mxl_handover::Handover* handover) { handover_ = handover; }
+    // Writes the AUs of grain n (output ticks of the primary stream: video, else the audio).
+    [[nodiscard]] bool writes(std::uint64_t n) const { return handover_ == nullptr || handover_->writes(n); }
+    // A standby before its state is loaded encodes nothing.
+    [[nodiscard]] bool idle() const { return handover_ != nullptr && handover_->is_standby() && !handover_->is_loaded(); }
+    // A standby (the flows are another process's until it takes over).
+    [[nodiscard]] bool standby() const { return handover_ != nullptr && handover_->is_standby(); }
+    // The primary stream committed the AUs of grain n.
+    void wrote(std::uint64_t n)
+    {
+        if (handover_ != nullptr)
+        {
+            handover_->wrote(n);
+        }
+    }
+    // The tick the primary stream is at, and its rate.
+    [[nodiscard]] std::uint64_t tickIndex() const { return tick_.load(); }
+    void setTick(std::uint64_t n) { tick_.store(n); }
+    [[nodiscard]] Rate primaryRate() const;
+    // Every stream of the document has its flow open and encodes (a standby is warm).
+    [[nodiscard]] bool warm() const;
+    // Counts the frames for warm() from now on (after a load).
+    void resetWarm();
+    // The handover snapshot: the document and the receivers' activations (JSON).
+    [[nodiscard]] std::string handoverSnapshot() const;
+    // The flows of `document`; and why this process could not write them (a flow of the same id
+    // and another definition exists): empty when it can.
+    [[nodiscard]] std::vector<StreamFlow> streamFlows(Document const& document) const;
+    [[nodiscard]] std::string takeOverProblem(Document const& document) const;
 
     [[nodiscard]] std::string statusJson() const;
     [[nodiscard]] std::string metrics() const;
@@ -130,5 +172,8 @@ private:
     FlowRoute routes_[1 + kAudioReceivers];
     std::atomic<std::uint64_t> generation_{1};
     bool started_ = false;
+    mxl_handover::Handover* handover_ = nullptr;
+    std::atomic<std::uint64_t> tick_{0};
+    std::atomic<bool> hasVideo_{false}; // the video is the primary stream (tick, wrote)
 };
 } // namespace srtgw::encoder

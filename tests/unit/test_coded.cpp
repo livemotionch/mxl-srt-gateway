@@ -786,6 +786,56 @@ TEST_CASE("coded: MXL sequence gap and writer restart")
         CHECK(after[0].header.discontinuity());
     }
 }
+
+TEST_CASE("coded: handover, a second writer follows the first one's last AU")
+{
+    TempDomain dir;
+    MxlDomain old(dir.path, dir.id, 200000000, true);
+    // The new process: its own MXL instance (one instance reuses its writer handle).
+    MxlDomain next(dir.path, dir.id, 200000000, false);
+    auto const spec = videoSpec("unit-h", 1524);
+    auto const data = pattern(5000, 7);
+    std::uint64_t t = 1764500000000000000ULL;
+    Writer a(old, spec, kDitH264);
+    Reader reader;
+    REQUIRE(reader.open(dir.path, spec.id));
+    for (int i = 0; i < 3; ++i)
+    {
+        REQUIRE(a.write(static_cast<std::int64_t>(t), t, i == 0 ? kFlagSync : 0, data.data(), data.size()));
+        t += 20000000;
+    }
+    // A standby never replaces a flow of another definition: it refuses it.
+    auto other = spec;
+    other.grainRate = 3000;
+    CHECK_THROWS(Writer(next, other, kDitH264, true));
+    Writer b(next, spec, kDitH264, true);
+    // B's first AU (the IDR at the switch) waits for A's last one (the AU at t).
+    std::uint64_t const last = t;
+    b.follow(last, 5000);
+    REQUIRE(b.write(static_cast<std::int64_t>(t + 20000000), t + 20000000, kFlagSync | kFlagParameterSets, data.data(), data.size()));
+    CHECK(b.waiting());
+    REQUIRE(a.write(static_cast<std::int64_t>(t), t, 0, data.data(), data.size()));
+    REQUIRE(b.write(static_cast<std::int64_t>(t + 40000000), t + 40000000, 0, data.data(), data.size()));
+    CHECK_FALSE(b.waiting());
+    CHECK(b.followResult() == "followed");
+    auto const aus = readAll(reader, dir.path, spec.id, 6);
+    REQUIRE(aus.size() == 6);
+    for (std::size_t i = 0; i < aus.size(); ++i)
+    {
+        CHECK(aus[i].header.sequence == i);
+        CHECK(aus[i].header.ptsNs == static_cast<std::int64_t>(1764500000000000000ULL + i * 20000000));
+    }
+    CHECK(aus[4].header.sync());
+    CHECK_FALSE(aus[4].header.discontinuity());
+    CHECK(reader.counters().sequenceGaps == 0);
+    CHECK(reader.counters().dropped == 0);
+    // Nobody commits the AU it waits for: it writes after the timeout.
+    MxlDomain third(dir.path, dir.id, 200000000, false);
+    Writer c(third, spec, kDitH264, true);
+    c.follow(t + 1000000000, 0);
+    REQUIRE(c.write(static_cast<std::int64_t>(t + 60000000), t + 60000000, kFlagSync, data.data(), data.size()));
+    CHECK(c.followResult() == "timeout");
+}
 #endif
 
 TEST_CASE("encoder document: A/V delays, live signature, history check")

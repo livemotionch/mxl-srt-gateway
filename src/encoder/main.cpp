@@ -4,6 +4,7 @@
 #include "encoder/nmos_node.hpp"
 #include "encoder/service.hpp"
 #include "ops/httpserver.hpp"
+#include "util/jsonutil.hpp"
 #include "util/logging.hpp"
 #include "util/uuid.hpp"
 #include "version.hpp"
@@ -14,7 +15,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 
@@ -83,6 +87,105 @@ bool parseTestRoute(std::string const& text, srtgw::FlowRoute* route)
     route->flowId = text.substr(slash + 1);
     return srtgw::isUuid(route->domainId) && srtgw::isUuid(route->flowId);
 }
+
+// Updates without interruption (third_party/mxl_handover): what the handover needs of the
+// encoder. Its state is the document and the receivers' IS-05 activations; nothing ever moves
+// (busy is false).
+class EncoderFunction : public mxl_handover::Function
+{
+public:
+    EncoderFunction(srtgw::encoder::Service& service, std::mutex& controlMu, std::function<void()> registerNmos)
+        : service_(service)
+        , controlMu_(controlMu)
+        , registerNmos_(std::move(registerNmos))
+    {
+    }
+
+    [[nodiscard]] std::string version() const override { return srtgw::kVersion; }
+    [[nodiscard]] std::uint64_t grain_index() const override { return service_.tickIndex(); }
+    [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> grain_rate() const override
+    {
+        auto const rate = service_.primaryRate();
+        return {static_cast<std::uint32_t>(rate.num), static_cast<std::uint32_t>(rate.den)};
+    }
+    [[nodiscard]] bool busy() const override { return false; }
+
+    std::optional<std::string> snapshot(std::function<void()> const& freeze, mxl_handover::Busy&) override
+    {
+        // Under the lock of PUT /api/v1/config: no document change between the two.
+        std::lock_guard const lock{controlMu_};
+        freeze();
+        return service_.handoverSnapshot();
+    }
+
+    mxl_handover::Loaded load(std::string const& text) override
+    {
+        using namespace srtgw;
+        mxl_handover::Loaded out;
+        std::string err;
+        auto const root = json::parse(text, &err);
+        if (!err.empty() || !json::isObject(root))
+        {
+            out.error = "snapshot: not a JSON object" + (err.empty() ? std::string() : ": " + err);
+            return out;
+        }
+        if (json::asString(json::fieldValue(root, "format")) != "mxl-encoder-handover")
+        {
+            out.error = "snapshot: not an mxl-encoder snapshot";
+            return out;
+        }
+        encoder::Document document;
+        try
+        {
+            document = encoder::parseDocument(json::fieldValue(root, "document").serialize());
+        }
+        catch (encoder::DocumentError const& ex)
+        {
+            out.error = std::string("snapshot document: ") + ex.what();
+            return out;
+        }
+        if (auto const problem = encoder::delayProblem(document, service_.settings().config.historyDurationNs); !problem.empty())
+        {
+            out.warnings.push_back(problem);
+        }
+        if (auto const problem = service_.takeOverProblem(document); !problem.empty())
+        {
+            out.error = problem;
+            return out;
+        }
+        std::lock_guard const lock{controlMu_};
+        service_.apply(document);
+        auto const routes = json::fieldValue(root, "routes");
+        if (routes.is<picojson::array>())
+        {
+            for (auto const& item : routes.get<picojson::array>())
+            {
+                double const n = json::fieldValue(item, "receiver").is<double>() ? json::fieldValue(item, "receiver").get<double>() : -1;
+                if (n < 0 || n > encoder::kAudioReceivers)
+                {
+                    out.warnings.push_back("a route of an unknown receiver is ignored");
+                    continue;
+                }
+                FlowRoute route;
+                route.active = json::fieldValue(item, "active").is<bool>() && json::fieldValue(item, "active").get<bool>();
+                route.domainId = json::asString(json::fieldValue(item, "domain_id"));
+                route.flowId = json::asString(json::fieldValue(item, "flow_id"));
+                route.senderId = json::asString(json::fieldValue(item, "sender_id"));
+                service_.setRoute(static_cast<int>(n), route);
+            }
+        }
+        service_.resetWarm();
+        log::info("handover_loaded", {{"document", encoder::documentJson(service_.document())}});
+        return out;
+    }
+
+    void register_nmos() override { registerNmos_(); }
+
+private:
+    srtgw::encoder::Service& service_;
+    std::mutex& controlMu_;
+    std::function<void()> registerNmos_;
+};
 
 void saveState(std::string const& dir, std::string const& json)
 {
@@ -199,7 +302,34 @@ int main()
                                   {"web_port", std::to_string(settings.config.webPort)}, {"nmos_port", std::to_string(settings.config.nmosPort)},
                                   {"domain", settings.config.mxlOutputDomainDir}, {"document", origin}});
 
+        // Updates without interruption: a standby (LM_HANDOVER=standby while another process
+        // writes our flows) opens them, writes nothing and waits for the handover.
+        mxl_handover::logger() = [](bool warning, std::string const& message) {
+            if (warning)
+            {
+                log::warn("handover", {{"detail", message}});
+            }
+            else
+            {
+                log::info("handover", {{"detail", message}});
+            }
+        };
+        std::string firstFlow;
+        {
+            auto const ids = encoder::makeEncoderIds(settings.config.nmosSeed);
+            if (document.video)
+            {
+                firstFlow = ids.video().flow;
+            }
+            else if (!document.audioTracks.empty())
+            {
+                firstFlow = ids.audio(document.audioTracks.front().id).flow;
+            }
+        }
+        mxl_handover::Handover handover{firstFlow.empty() ? mxl_handover::Start::active
+                                                          : mxl_handover::Handover::at_start(settings.config.mxlOutputDomainDir, firstFlow)};
         encoder::Service service(settings);
+        service.setHandover(&handover);
         // Test knobs: connect the raw receivers without IS-05.
         if (auto const video = env("ENCODER_TEST_VIDEO_FLOW"); !video.empty())
         {
@@ -228,7 +358,9 @@ int main()
         service.start(document);
 
         encoder::EncoderNode nmos(service);
-        if (env("ENCODER_NMOS", "on") != "off")
+        bool const nmosOn = env("ENCODER_NMOS", "on") != "off";
+        // A standby does not register (the ids are the running process's) until the handover.
+        if (nmosOn && !handover.is_standby())
         {
             try
             {
@@ -243,10 +375,42 @@ int main()
         }
 
         std::mutex putMu;
+        EncoderFunction function(service, putMu, [&] {
+            if (!nmosOn || nmos.running())
+            {
+                return;
+            }
+            try
+            {
+                nmos.start();
+            }
+            catch (std::exception const& ex)
+            {
+                log::error("nmos_start_failed", {{"port", std::to_string(settings.config.nmosPort)}, {"error", ex.what()}});
+            }
+        });
         HttpServer server;
         server.setHandler([&](HttpRequest const& request) -> HttpResponse {
             try
             {
+                // Updates without interruption: control is refused while a standby, frozen or
+                // handed over; the handover's own requests.
+                auto handoverReply = [](mxl_handover::Response const& r) {
+                    auto response = reply(r.status, r.body);
+                    if (r.retry_after)
+                    {
+                        response.headers.emplace_back("Retry-After", "1");
+                    }
+                    return response;
+                };
+                if (auto const r = mxl_handover::guard(handover, request.method, request.path); r.handled)
+                {
+                    return handoverReply(r);
+                }
+                if (auto const r = mxl_handover::handle(handover, function, request.method, request.path, request.body); r.handled)
+                {
+                    return handoverReply(r);
+                }
                 if (request.path == "/livez")
                 {
                     return reply(200, "{\"ok\":true}");
@@ -288,7 +452,10 @@ int main()
                         }
                         service.apply(next);
                         auto const json = encoder::documentJson(service.document());
-                        saveState(settings.config.stateDir, json);
+                        if (handover.owns_state())
+                        {
+                            saveState(settings.config.stateDir, json);
+                        }
                         log::info("config_applied", {{"document", json}});
                         return reply(200, json);
                     }
@@ -323,9 +490,11 @@ int main()
         while (gSignal.load() == 0)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // Ready to take over: every output flow open and encoding (warm).
+            handover.set_ready(service.warm());
         }
         int const signal = gSignal.load();
-        log::info("stopping", {{"signal", std::to_string(signal)}});
+        log::info("stopping", {{"signal", std::to_string(signal)}, {"handover", handover.phase()}});
         auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(1, settings.config.shutdownTimeoutS));
         service.requestStop();
         service.stop();

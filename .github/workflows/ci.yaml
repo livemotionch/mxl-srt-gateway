@@ -115,5 +115,8 @@ jobs:
       - name: mxl-encoder (encoded flows)
         run: ENCODER_TEST_DIR=/tmp tests/integration/encoder.sh ./build/mxl-encoder
 
+      - name: mxl-encoder updates without interruption (handover)
+        run: HANDOVER_TEST_DIR=/tmp tests/integration/handover.sh ./build/mxl-encoder
+
       - name: Coded egress (encoded flows into the TS)
         run: CODED_TEST_DIR=/tmp tests/integration/coded_egress.sh ./build/mxl-srt-gateway

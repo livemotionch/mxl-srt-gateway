@@ -29,7 +29,9 @@ extern "C"
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <sstream>
@@ -156,6 +158,42 @@ void adtsHeader(int channels, std::size_t payload, std::uint8_t* h)
     h[6] = 0xFC;
 }
 
+// The encoded flow of the video and of an audio track (contract §1.4).
+StreamFlow videoFlow(EncoderIds const& ids, std::string const& instance, std::string const& name, Video const& video)
+{
+    StreamFlow out;
+    auto& spec = out.spec;
+    spec.id = ids.video().flow;
+    spec.label = name + " video";
+    spec.description = spec.label;
+    spec.group = instance + ":" + spec.label;
+    spec.grainRate = coded::grainRateFor(video.bitrate, targetFormat(video).rate.hz());
+    spec.codedTag = videoCodedTag(video);
+    out.dit = coded::ditFor(video.codec);
+    return out;
+}
+
+StreamFlow audioFlow(EncoderIds const& ids, std::string const& instance, std::string const& name, AudioTrack const& cfg, Rate const& rate)
+{
+    StreamFlow out;
+    auto& spec = out.spec;
+    spec.id = ids.audio(cfg.id).flow;
+    spec.label = name + " audio " + cfg.id;
+    spec.description = spec.label;
+    spec.group = instance + ":" + spec.label;
+    // The configured rate (the opened encoder's is the same; 302M: 48000 × channels × 28).
+    std::int64_t const bitrate = trackBitrate(cfg);
+    spec.grainRate = coded::grainRateFor(bitrate, coded::audioAusPerSecond(cfg.codec, rate.hz()));
+    spec.codedTag = audioCodedTag(cfg);
+    out.dit = coded::ditFor(cfg.codec);
+    return out;
+}
+
+Rate documentRate(Document const& document)
+{
+    return document.video ? targetFormat(*document.video).rate : Rate{25, 1, "25"};
+}
+
 std::string stateGauge(std::string const& state)
 {
     if (state == "running")
@@ -214,6 +252,8 @@ struct Service::VideoStream
     std::atomic<bool> stop{false};
     // A/V sync contract v1: video.delay_ms in whole frames, changed live (Service::apply).
     std::atomic<std::int64_t> delayFrames{0};
+    // Frames sent to the encoder (Service::warm; reset by a handover load).
+    std::atomic<std::uint64_t> warmFrames{0};
     mutable std::mutex mu;
     VideoStatus status;
     std::thread thread;
@@ -289,14 +329,8 @@ void Service::VideoStream::run()
     std::unique_ptr<coded::Writer> writer;
     try
     {
-        coded::FlowSpec spec;
-        spec.id = svc.ids_.video().flow;
-        spec.label = name + " video";
-        spec.description = spec.label;
-        spec.group = svc.settings_.instance + ":" + spec.label;
-        spec.grainRate = coded::grainRateFor(video.bitrate, target.rate.hz());
-        spec.codedTag = videoCodedTag(video);
-        writer = std::make_unique<coded::Writer>(*svc.output_, spec, coded::ditFor(video.codec));
+        auto flow = videoFlow(svc.ids_, svc.settings_.instance, name, video);
+        writer = std::make_unique<coded::Writer>(*svc.output_, flow.spec, flow.dit, svc.standby());
     }
     catch (std::exception const& ex)
     {
@@ -352,6 +386,13 @@ void Service::VideoStream::run()
     std::uint64_t reopens = 0;
     std::uint64_t index = grainIndexNow(target.rate);
     AVPacket* packet = av_packet_alloc();
+    // Handover: the last AU not written (its MXL timestamp), whether the AUs before the next
+    // written one were skipped, whether this stream wrote any, and whether the last frame sent
+    // to the encoder is one this process writes.
+    std::uint64_t lastSkippedDts = 0;
+    bool skipped = false;
+    bool everWritten = false;
+    bool sentWrote = true;
 
     // GPU_FLOWS (Livemotion): with NVENC at the source's raster the grain is converted from the
     // flow's GPU copy (mxl-gpu) straight into the NVENC frame; a miss reads the host grain for
@@ -419,10 +460,39 @@ void Service::VideoStream::run()
             {
                 flags |= coded::kFlagSubstitute;
             }
-            if (!writer->write(ptsNs, static_cast<std::uint64_t>(std::max<std::int64_t>(0, dtsNs)), flags, packet->data, static_cast<std::size_t>(packet->size)))
+            auto const grain = static_cast<std::uint64_t>(pts);
+            auto const timestamp = static_cast<std::uint64_t>(std::max<std::int64_t>(0, dtsNs));
+            if (!svc.writes(grain))
+            {
+                // Handover: another process writes this grain (a warm standby, or handed over).
+                lastSkippedDts = timestamp;
+                skipped = true;
+                av_packet_unref(packet);
+                continue;
+            }
+            if (skipped)
+            {
+                skipped = false;
+                if (!everWritten)
+                {
+                    // Taking over: after the old process's last AU, on its sequence numbers.
+                    writer->follow(lastSkippedDts);
+                }
+                else
+                {
+                    // Writing again after an abort: readers wait for the IDR this frame forced.
+                    writer->skipSequence(1);
+                }
+            }
+            if (!writer->write(ptsNs, timestamp, flags, packet->data, static_cast<std::size_t>(packet->size)))
             {
                 std::lock_guard const lock{mu};
                 ++status.writeErrors;
+            }
+            everWritten = true;
+            if (!writer->waiting())
+            {
+                svc.wrote(grain);
             }
             meter.add(0, static_cast<std::uint64_t>(packet->size));
             {
@@ -444,6 +514,18 @@ void Service::VideoStream::run()
         if (nowIndex > index + 4)
         {
             index = nowIndex;
+        }
+        svc.setTick(index);
+        if (svc.idle())
+        {
+            // A standby before its state is loaded: nothing to read or encode yet.
+            {
+                std::lock_guard const lock{mu};
+                status.state = "standby";
+            }
+            forceKey = true;
+            ++index;
+            continue;
         }
         std::uint64_t const tickNs = grainTimeNs(target.rate, index);
         std::uint64_t const nextTickNs = grainTimeNs(target.rate, index + 1);
@@ -868,11 +950,24 @@ void Service::VideoStream::run()
                     frame->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
                 }
             }
+            // Handover: the first frame this process writes after frames it did not write is an
+            // IDR (the new side at grain `at`, the old side again after an abort). With B-frames
+            // the old side's last frame is a P: nothing it writes refers to a frame it doesn't.
+            bool const writesFrame = svc.writes(index);
+            if (writesFrame && !sentWrote)
+            {
+                forceKey = true;
+            }
+            sentWrote = writesFrame;
             if (forceKey)
             {
                 frame->pict_type = AV_PICTURE_TYPE_I;
                 frame->flags |= AV_FRAME_FLAG_KEY;
                 forceKey = false;
+            }
+            else if (video.bframes > 0 && writesFrame && !svc.writes(index + 1))
+            {
+                frame->pict_type = AV_PICTURE_TYPE_P;
             }
             sentAt[frame->pts] = {Clock::now(), substitute};
             while (sentAt.size() > 64)
@@ -884,6 +979,7 @@ void Service::VideoStream::run()
                 drain();
             }
             ++frames;
+            warmFrames.fetch_add(1);
             substituteFrames += substitute ? 1 : 0;
             meter.add(1, 0);
         }
@@ -946,6 +1042,11 @@ struct Service::AudioEngine
         bool haveStart = false;
         // A/V sync contract v1: the samples this track is read later by (changed live).
         std::int64_t delaySamples = 0;
+        // Handover, as the video's: the last AU not written, skipped since, wrote any.
+        std::uint64_t lastSkippedDts = 0;
+        bool skipped = false;
+        bool everWritten = false;
+        std::uint64_t encodedFrames = 0; // since the last resetWarm
         RateMeter meter;
         AudioStatus status;
 
@@ -982,6 +1083,14 @@ struct Service::AudioEngine
     bool dirty_ = true;
     std::vector<AudioStatus> statuses_;
     std::thread thread;
+    // The tick rate and read offset (grains) of the running loop: an AU's grain for the handover.
+    Rate tickRate_{25, 1, "25"};
+    int const offset_ = EgressSettings{}.readOffsetGrains;
+    // The newest grain whose AUs this tick committed (the primary stream without video).
+    std::uint64_t wroteGrain_ = 0;
+    bool wroteThisTick_ = false;
+    std::atomic<bool> warm_{false};
+    std::atomic<bool> resetWarm_{false};
 
     explicit AudioEngine(Service& service)
         : svc(service)
@@ -1040,16 +1149,8 @@ struct Service::AudioEngine
         }
         try
         {
-            coded::FlowSpec spec;
-            spec.id = svc.ids_.audio(cfg.id).flow;
-            spec.label = name + " audio " + cfg.id;
-            spec.description = spec.label;
-            spec.group = svc.settings_.instance + ":" + spec.label;
-            // The configured rate (the opened encoder's is the same; 302M: 48000 × channels × 28).
-            std::int64_t const bitrate = trackBitrate(cfg);
-            spec.grainRate = coded::grainRateFor(bitrate, coded::audioAusPerSecond(cfg.codec, rate.hz()));
-            spec.codedTag = audioCodedTag(cfg);
-            track->writer = std::make_unique<coded::Writer>(*svc.output_, spec, coded::ditFor(cfg.codec));
+            auto flow = audioFlow(svc.ids_, svc.settings_.instance, name, cfg, rate);
+            track->writer = std::make_unique<coded::Writer>(*svc.output_, flow.spec, flow.dit, svc.standby());
         }
         catch (std::exception const& ex)
         {
@@ -1068,6 +1169,30 @@ struct Service::AudioEngine
     void writePacket(Track& track, AVPacket* packet, bool substitute)
     {
         std::int64_t const ptsNs = sampleNs(packet->pts);
+        // Handover: the AU belongs to the grain its PTS falls in (the video's time base: grain n
+        // is shown at grainTimeNs(n - offset)). Both sides frame the samples alike (feed), so the
+        // AUs below grain `at` are the old side's and the others the new side's, none twice.
+        auto const timestamp = static_cast<std::uint64_t>(std::max<std::int64_t>(0, ptsNs));
+        std::uint64_t const grain = grainIndexAt(tickRate_, timestamp) + static_cast<std::uint64_t>(offset_);
+        if (!svc.writes(grain))
+        {
+            track.lastSkippedDts = timestamp;
+            track.skipped = true;
+            return;
+        }
+        if (track.skipped)
+        {
+            track.skipped = false;
+            if (!track.everWritten)
+            {
+                track.writer->follow(track.lastSkippedDts);
+            }
+            else
+            {
+                track.writer->skipSequence(1);
+            }
+        }
+        track.everWritten = true;
         std::uint16_t flags = coded::kFlagSync;
         if (substitute)
         {
@@ -1092,6 +1217,11 @@ struct Service::AudioEngine
         track.status.substituteAus += substitute ? 1 : 0;
         track.status.writeErrors += ok ? 0 : 1;
         track.meter.add(1, bytes);
+        if (!track.writer->waiting() && (!wroteThisTick_ || grain > wroteGrain_))
+        {
+            wroteGrain_ = grain;
+            wroteThisTick_ = true;
+        }
     }
 
     // Takes `count` samples (`substitute` when any route had no audio) starting at sample `start`.
@@ -1105,9 +1235,25 @@ struct Service::AudioEngine
         std::int64_t const queued = static_cast<std::int64_t>(track.fifo.size() / static_cast<std::size_t>(channels));
         if (!track.haveStart || track.fifoStart + queued != start)
         {
-            // First samples, or ticks were skipped: start the queue again at this chunk.
+            // First samples, or ticks were skipped: start the queue again at this chunk, at a
+            // multiple of the codec's frame size (sample index from the TAI epoch): every
+            // process frames the same samples alike, so a handover switches at a frame boundary.
             track.fifo.clear();
             track.segments.clear();
+            int skip = 0;
+            if (track.enc->frame_size > 0)
+            {
+                std::int64_t const size = track.enc->frame_size;
+                skip = static_cast<int>(((size - start % size) % size + size) % size);
+            }
+            if (skip >= count)
+            {
+                track.haveStart = false;
+                return;
+            }
+            interleaved += static_cast<std::ptrdiff_t>(skip * channels);
+            count -= skip;
+            start += skip;
             track.fifoStart = start;
             track.haveStart = true;
         }
@@ -1143,6 +1289,7 @@ struct Service::AudioEngine
             track.fifo.erase(track.fifo.begin(), track.fifo.begin() + static_cast<std::ptrdiff_t>(frameSize * channels));
             frame->pts = track.fifoStart;
             track.fifoStart += frameSize;
+            ++track.encodedFrames;
             if (avcodec_send_frame(track.enc, frame) >= 0)
             {
                 while (avcodec_receive_packet(track.enc, packet) >= 0)
@@ -1245,6 +1392,39 @@ void Service::AudioEngine::run()
         {
             index = nowIndex;
         }
+        tickRate_ = rate;
+        if (!svc.hasVideo_.load())
+        {
+            svc.setTick(index);
+        }
+        if (resetWarm_.exchange(false))
+        {
+            for (auto& track : tracks)
+            {
+                track->encodedFrames = 0;
+            }
+        }
+        if (svc.idle())
+        {
+            // A standby before its state is loaded: nothing to read or encode yet.
+            for (auto& track : tracks)
+            {
+                track->haveStart = false;
+                track->status.state = "standby";
+            }
+            warm_.store(false);
+            {
+                std::lock_guard const lock{mu};
+                statuses_.clear();
+                for (auto const& track : tracks)
+                {
+                    statuses_.push_back(track->status);
+                }
+            }
+            ++index;
+            continue;
+        }
+        wroteThisTick_ = false;
         int const count = samplesPerGrain(static_cast<std::int64_t>(index), rate.num, rate.den);
         std::int64_t const end = sampleIndexAtGrain(static_cast<std::int64_t>(index + 1), rate.num, rate.den) - sampleIndexAtGrain(offset, rate.num, rate.den);
         std::int64_t const start = end - count;
@@ -1365,6 +1545,16 @@ void Service::AudioEngine::run()
             track.status.state = substitute ? "no_signal" : "running";
             track.status.bitrateBps = track.meter.bps;
         }
+        bool warm = true;
+        for (auto const& track : tracks)
+        {
+            warm = warm && track->enc != nullptr && track->writer && track->encodedFrames >= 5;
+        }
+        warm_.store(warm);
+        if (wroteThisTick_ && !svc.hasVideo_.load())
+        {
+            svc.wrote(wroteGrain_);
+        }
         {
             std::lock_guard const lock{mu};
             statuses_.clear();
@@ -1410,6 +1600,7 @@ void Service::start(Document document)
     {
         rate = targetFormat(*document_.video).rate;
     }
+    hasVideo_.store(document_.video.has_value());
     audio_->set(document_.audioTracks, trackDelays(document_), document_.name, rate);
     generation_.fetch_add(1);
     log::info("encoder_started", {{"name", document_.name}, {"video", document_.video ? document_.video->codec : "none"},
@@ -1470,6 +1661,7 @@ void Service::apply(Document document)
     {
         rate = targetFormat(*document.video).rate;
     }
+    hasVideo_.store(document.video.has_value());
     if (audio_)
     {
         audio_->set(document.audioTracks, trackDelays(document), document.name, rate);
@@ -1505,6 +1697,86 @@ FlowRoute Service::route(int receiver) const
     return routes_[receiver];
 }
 
+Rate Service::primaryRate() const
+{
+    std::lock_guard const lock{mu_};
+    return documentRate(document_);
+}
+
+bool Service::warm() const
+{
+    std::lock_guard const lock{mu_};
+    bool const videoWarm = !document_.video || (video_ && video_->warmFrames.load() >= 10);
+    bool const audioWarm = document_.audioTracks.empty() || (audio_ && audio_->warm_.load());
+    return videoWarm && audioWarm;
+}
+
+void Service::resetWarm()
+{
+    std::lock_guard const lock{mu_};
+    if (video_)
+    {
+        video_->warmFrames.store(0);
+    }
+    if (audio_)
+    {
+        audio_->warm_.store(false);
+        audio_->resetWarm_.store(true);
+    }
+}
+
+std::string Service::handoverSnapshot() const
+{
+    std::string out = "{\"format\":\"mxl-encoder-handover\",\"version\":1,\"document\":" + documentJson(document()) + ",\"routes\":[";
+    bool first = true;
+    for (int n = 0; n <= kAudioReceivers; ++n)
+    {
+        auto const r = route(n);
+        if (!r.active && r.flowId.empty())
+        {
+            continue;
+        }
+        out += std::string(first ? "" : ",") + "{\"receiver\":" + std::to_string(n) + ",\"active\":" + (r.active ? "true" : "false") +
+               ",\"domain_id\":" + str(r.domainId) + ",\"flow_id\":" + str(r.flowId) + ",\"sender_id\":" + str(r.senderId) + "}";
+        first = false;
+    }
+    return out + "]}";
+}
+
+std::vector<StreamFlow> Service::streamFlows(Document const& document) const
+{
+    std::vector<StreamFlow> out;
+    std::string const name = document.name.empty() ? settings_.name : document.name;
+    if (document.video)
+    {
+        out.push_back(videoFlow(ids_, settings_.instance, name, *document.video));
+    }
+    for (auto const& track : document.audioTracks)
+    {
+        out.push_back(audioFlow(ids_, settings_.instance, name, track, documentRate(document)));
+    }
+    return out;
+}
+
+std::string Service::takeOverProblem(Document const& document) const
+{
+    for (auto const& flow : streamFlows(document))
+    {
+        auto const path = std::filesystem::path(settings_.config.mxlOutputDomainDir) / (flow.spec.id + ".mxl-flow") / "flow_def.json";
+        std::ifstream in(path, std::ios::binary);
+        if (!in)
+        {
+            continue;
+        }
+        std::string const existing((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (existing != coded::flowDefinition(flow.spec))
+        {
+            return "flow " + flow.spec.id + " (" + flow.spec.label + ") is defined otherwise by the running version";
+        }
+    }
+    return {};
+}
+
 std::shared_ptr<MxlDomain> Service::inputDomain(std::string const& domainId) const
 {
     if (domainId.empty())
@@ -1531,7 +1803,8 @@ std::shared_ptr<MxlDomain> Service::inputDomain(std::string const& domainId) con
 std::string Service::statusJson() const
 {
     std::lock_guard const lock{mu_};
-    std::string out = "{\"name\":" + str(document_.name) + ",\"domain_id\":" + str(settings_.config.mxlOutputDomainId) + ",\"video\":";
+    std::string out = "{\"name\":" + str(document_.name) + ",\"domain_id\":" + str(settings_.config.mxlOutputDomainId) +
+                      ",\"handover\":" + (handover_ != nullptr ? str(handover_->phase()) : "null") + ",\"video\":";
     if (document_.video && video_)
     {
         auto const s = video_->snapshot();
