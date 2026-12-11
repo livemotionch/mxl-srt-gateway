@@ -11,7 +11,9 @@
 # first AU of B is an IDR with SPS/PPS; FFmpeg decodes the dumped elementary streams with
 # -err_detect explode; the bar moves one step per frame through the switch (no frame missing or
 # repeated); the decoded AAC and MP2 follow the written sines through the switch (no gap, no
-# overlap, no jump); the standby refuses control (503) and writes nothing until `at`.
+# overlap, no jump); the standby refuses control (503) and writes nothing until `at`; a standby
+# whose document differs from A's (other flow ids) is still a standby (the presence lock in
+# STATE_DIR) and, stopped, leaves A's flows and output domain alone.
 # Usage: tests/integration/handover.sh [mxl-encoder] [flow-writer] [coded-probe]
 # Env: HANDOVER_TEST_DIR (default /dev/shm), HANDOVER_BFRAMES (default 0; 2 tests B-frames with
 # tune film), HANDOVER_SECONDS (probe length, default 30).
@@ -30,7 +32,7 @@ WORK, BIN, WRITER, PROBE = (os.environ[k] for k in ("WORK", "BIN", "WRITER", "PR
 BFRAMES = int(os.environ.get("HANDOVER_BFRAMES", "0"))
 SECONDS = float(os.environ.get("HANDOVER_SECONDS", "30"))
 SRC, VIDEO, AUDIO = "5a5a5a5a-0000-4000-8000-000000000003", "5a5a5a5a-0000-4000-8000-0000000000f1", "5a5a5a5a-0000-4000-8000-0000000000f2"
-PORTS = {"a": 18301, "b": 18302}
+PORTS = {"a": 18301, "b": 18302, "c": 18303, "d": 18304}
 FPS = 50
 failures = []
 
@@ -128,6 +130,25 @@ check("the standby refuses control (503, Retry-After)", code == 503 and headers.
 time.sleep(2)
 check("the standby encodes nothing before its load", call("b", "GET", "/api/v1/status")[1]["video"]["state"] == "standby")
 
+# A standby whose document differs from the running one's (other tracks, no video: it computes
+# other flow ids, none of which A writes) is still a standby: A holds the presence lock in the
+# instance's state directory. Stopped as the orchestrator's undo stops it, it removes nothing: A's
+# flows and output domain stay and A goes on writing.
+other = {"name": "Other", "video": None, "audio_tracks": [
+    {"id": "other", "codec": "aac", "layout": "stereo", "bitrate": 128000, "language": "deu", "label": "Other",
+     "routes": [{"receiver": 1, "channel": 1}, {"receiver": 1, "channel": 2}]}]}
+for side, extra, what in [("c", {}, "the same output domain"),
+                          ("d", {"MXL_OUTPUT_DOMAIN_DIR": f"{WORK}/mxl/enc-empty"}, "an output domain nobody writes (the lock alone)")]:
+    p = encoder(side, {"LM_HANDOVER": "standby", "ENCODER_CONFIG_JSON": json.dumps(other), **extra})
+    st = call(side, "GET", "/api/v1/handover")[1]
+    check(f"a standby with another document ({what}) starts as a standby", st["phase"] == "standby", st["phase"])
+    check(f"it refuses control (503)", call(side, "PUT", "/api/v1/config", other)[0] == 503)
+    before = call("a", "GET", "/api/v1/handover")[1]["last_written"]
+    p.send_signal(signal.SIGTERM)
+    check("stopped (SIGTERM), it exits", p.wait(timeout=20) in (0, 143), str(p.returncode))
+    check("A's flows and output domain are still there", all(os.path.exists(f"{WORK}/mxl/enc/{f}.mxl-flow/data") for f in flows.values()))
+    check("A goes on writing, active", wait("A writing on", lambda: (lambda h: h["phase"] == "active" and h["last_written"] > before + 5)(call("a", "GET", "/api/v1/handover")[1]), 10))
+
 # A handover that is aborted before its grain (the orchestrator's undo): A goes on writing, B is
 # a standby again; nothing in the flows shows it.
 code, frozen, _ = call("a", "POST", "/api/v1/handover/freeze", {"timeout_ms": 60000})
@@ -196,7 +217,10 @@ for name, flow in flows.items():
         check("video: PTS one frame apart throughout", all(abs(d - AU_NS[name]) <= 1 for d in steps), f"steps {sorted(set(steps))}")
     elif name == "video":
         pts = sorted(x["pts"] for x in aus)
-        check("video: every frame's PTS once (B-frames)", all(abs(pts[k + 1] - pts[k] - AU_NS[name]) <= 1 for k in range(len(pts) - 1)))
+        # The capture's last AUs in decode order may be a P whose B-frames came after it ended.
+        pts = pts[:len(pts) - (BFRAMES + 1)]
+        bad = [(k, len(pts), (pts[k] - aus[i]["pts"]) // AU_NS[name], pts[k + 1] - pts[k]) for k in range(len(pts) - 1) if abs(pts[k + 1] - pts[k] - AU_NS[name]) > 1]
+        check("video: every frame's PTS once (B-frames)", not bad, f"(index, of, frames from the switch, step) {bad[:6]}")
         dts = [x["dts"] for x in aus]
         check("video: DTS increasing through the switch", all(dts[k + 1] > dts[k] for k in range(len(dts) - 1)))
     else:

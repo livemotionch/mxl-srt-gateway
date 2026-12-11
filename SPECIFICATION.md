@@ -206,8 +206,10 @@ runtime (only that channel reconnects). Rendezvous mode is optional.
   so a GPU-only source read only by encoders stays GPU-only (README,
   "mxl-encoder", "GPU copies").
 - `mxl-encoder` updates without interruption (Livemotion, 1.5.1-lm.7; lm-mxl-stack
-  `docs/function-handover.md`, the vendored mxl-handover C++ header v0.2.0): started
-  with `LM_HANDOVER=standby` while another process writes its flows, it opens them,
+  `docs/function-handover.md`, the vendored mxl-handover C++ header v0.3.0): started
+  with `LM_HANDOVER=standby` while another process of the instance runs (it holds the
+  presence lock `STATE_DIR/.mxl-handover.lock`, taken first thing and held for the
+  whole run, from 1.5.1-lm.8; or writes any flow in the output domain), it opens them,
   writes, registers and saves nothing, refuses control and encodes nothing until it
   loads the running one's snapshot (the document and the receivers' IS-05
   activations); then it encodes without writing (warm). At grain `at` the old one

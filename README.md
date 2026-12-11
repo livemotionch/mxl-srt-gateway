@@ -532,7 +532,7 @@ Environment (the gateway's names where they exist): `NMOS_*`, `MXL_DOMAIN_SCAN_P
 | `ENCODER` | `auto` \| `nvenc` \| `cpu`: what a document's `video.encoder: auto` uses. |
 | `GPU_FLOWS` | `auto` (default) \| `off`: read the video from the flow's GPU copy when it encodes on NVENC (below). From the environment (the encoder has no settings file). |
 | `NMOS_SEED` | Seed of every id. Default `<host id>-enc-<name>`. |
-| `LM_HANDOVER=standby` | Start as the standby of a handover (below) when another process writes the flows; else active. |
+| `LM_HANDOVER=standby` | Start as the standby of a handover (below) when another process of this instance runs (it holds the presence lock in `STATE_DIR`, or writes any flow in the output domain); else active. |
 | `ENCODER_NMOS=off` | Tests: no NMOS node. |
 | `ENCODER_TEST_VIDEO_FLOW` | Tests: `<domain id>/<flow id>`, the video receiver's flow without IS-05. |
 | `ENCODER_TEST_AUDIO_FLOWS` | Tests: `<domain id>/<flow id>[,…]`, audio receivers 1, 2, … without IS-05. |
@@ -590,14 +590,18 @@ running one as a **standby**: `LM_HANDOVER=standby`, the same `NMOS_SEED`, outpu
 `STATE_DIR`, a `WEB_PORT`/`NMOS_PORT` of its own. The state machine, the start-up check, the
 routes under `/api/v1/handover` and the control guard are the vendored
 [mxl-handover](https://github.com/livemotionch/mxl-handover) C++ header
-(`third_party/mxl_handover/mxl_handover.hpp`, tag `v0.2.0`, unchanged).
+(`third_party/mxl_handover/mxl_handover.hpp`, tag `v0.3.0`, unchanged).
 
 - **Standby.** It opens its encoded flows (the same ones: MXL lets several writers hold a flow;
   one of another definition is not removed but refused), registers nothing in NMOS (its node
   does not start), saves nothing, answers `503` with `Retry-After: 1` to everything but a
-  `GET` and the handover, and encodes nothing until it is loaded. It starts active instead when
-  no other process writes its first flow (the video, else the first track), so a later
-  restart of that container does not wait for a handover.
+  `GET` and the handover, and encodes nothing until it is loaded. Whether another process of
+  the instance runs is decided first thing at start, before any flow is opened, by a presence
+  lock: every encoder holds a shared lock on `STATE_DIR/.mxl-handover.lock` for its whole run,
+  and a standby sees the running one by it (or, for a version before 1.5.1-lm.8 without the
+  lock, by its writing any flow in the output domain), whatever its own document (another
+  document means other flow ids). It starts active instead when no other process runs, so a
+  later restart of that container does not wait for a handover.
 - **Snapshot** (`POST /api/v1/handover/freeze` on the running one, under the lock of
   `PUT /api/v1/config`): `{"format": "mxl-encoder-handover", "version": 1, "document": {the
   encoder document}, "routes": [{"receiver": 0…16, "active", "domain_id", "flow_id",

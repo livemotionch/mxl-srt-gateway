@@ -249,6 +249,24 @@ int main()
         settings.name = env("ENCODER_NAME");
         // The document: ENCODER_CONFIG_JSON, else what the last PUT saved in STATE_DIR.
         auto loaded = loadFromSources({}, "", values);
+        // Updates without interruption, first thing (before opening any flow): this process's
+        // presence lock in STATE_DIR (the instance's volume), held for the whole run. A standby
+        // (LM_HANDOVER=standby while another process of this instance runs: it holds the lock, or
+        // an older version writes any flow in the output domain) opens the flows, writes nothing
+        // and waits for the handover. Not by flow ids: a standby whose document differs from the
+        // running one's would compute others.
+        mxl_handover::logger() = [](bool warning, std::string const& message) {
+            if (warning)
+            {
+                log::warn("handover", {{"detail", message}});
+            }
+            else
+            {
+                log::info("handover", {{"detail", message}});
+            }
+        };
+        mxl_handover::Presence presence;
+        auto const start = mxl_handover::Handover::start(loaded.config.stateDir, loaded.config.mxlOutputDomainDir, presence);
         std::string documentText = env("ENCODER_CONFIG_JSON");
         auto const statePath = std::filesystem::path(loaded.config.stateDir) / "encoder.json";
         std::string origin = "env";
@@ -302,32 +320,7 @@ int main()
                                   {"web_port", std::to_string(settings.config.webPort)}, {"nmos_port", std::to_string(settings.config.nmosPort)},
                                   {"domain", settings.config.mxlOutputDomainDir}, {"document", origin}});
 
-        // Updates without interruption: a standby (LM_HANDOVER=standby while another process
-        // writes our flows) opens them, writes nothing and waits for the handover.
-        mxl_handover::logger() = [](bool warning, std::string const& message) {
-            if (warning)
-            {
-                log::warn("handover", {{"detail", message}});
-            }
-            else
-            {
-                log::info("handover", {{"detail", message}});
-            }
-        };
-        std::string firstFlow;
-        {
-            auto const ids = encoder::makeEncoderIds(settings.config.nmosSeed);
-            if (document.video)
-            {
-                firstFlow = ids.video().flow;
-            }
-            else if (!document.audioTracks.empty())
-            {
-                firstFlow = ids.audio(document.audioTracks.front().id).flow;
-            }
-        }
-        mxl_handover::Handover handover{firstFlow.empty() ? mxl_handover::Start::active
-                                                          : mxl_handover::Handover::at_start(settings.config.mxlOutputDomainDir, firstFlow)};
+        mxl_handover::Handover handover{start};
         encoder::Service service(settings);
         service.setHandover(&handover);
         // Test knobs: connect the raw receivers without IS-05.

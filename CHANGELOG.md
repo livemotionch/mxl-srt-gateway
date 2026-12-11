@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.1-lm.8
+
+### Fixes
+
+- **`mxl-encoder`: a standby is a standby whenever another process of the instance runs, not only when that one writes the flow ids the standby computes.** Until now the start-up check looked at one fixed flow (the video, else the first track) computed from the standby's own document: a standby whose document differed from the running one's (other tracks, no video) found nobody writing it, started active, registered the same NMOS node and, stopped by the orchestrator's undo, removed the running process's output domain (seen with the multiviewer on Livemotion's dev VM). The encoder now takes a presence lock first thing at start, before any flow is opened, and holds it for the whole run: a shared lock on `STATE_DIR/.mxl-handover.lock` (the instance's volume, shared by both versions). `LM_HANDOVER=standby` starts a standby when another process holds it, or (1.5.1-lm.7, without the lock) writes any flow in the output domain; else active. The vendored [mxl-handover](https://github.com/livemotionch/mxl-handover) C++ header is `v0.3.0` (`Handover::start`, `Presence`; `third_party/mxl_handover/`, unchanged).
+- `tests/integration/handover.sh`: a standby with another document (other flow ids), in the same output domain and in one nobody writes (the lock alone), starts as a standby, refuses control and, stopped, leaves the running one's flows and output domain alone while it goes on writing. With B-frames the check of every frame's PTS leaves out the capture's last AUs (a P whose B-frames came after the capture ended).
+
 ## 1.5.1-lm.7
 
 ### Features
