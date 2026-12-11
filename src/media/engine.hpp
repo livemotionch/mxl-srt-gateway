@@ -45,6 +45,22 @@ struct CodedStreamStatus
     std::uint64_t gaps = 0;
 };
 
+// RTMP egress (ChannelConfig::rtmp): the connection to the server.
+struct RtmpStatus
+{
+    bool active = false;    // the channel is an RTMP egress
+    bool connected = false; // published: the header went out and packets are being written
+    std::string server;     // rtmpServerLabel: never the stream key
+    std::uint64_t connects = 0;
+    std::uint64_t failures = 0; // failed connects and lost connections
+    std::string lastError;
+    std::string lastErrorAt; // ISO 8601 UTC
+    std::uint64_t bytes = 0;  // written to the server, all connections
+    std::int64_t bitrateBps = 0;
+    std::string video; // "h264 1920x1080" or "" (no video in the FLV)
+    std::string audio; // "aac 2ch 48000" or ""
+};
+
 struct PipelineStatus
 {
     std::string state = "idle";
@@ -99,6 +115,7 @@ struct PipelineStatus
     std::vector<CodedStreamStatus> coded;
     std::int64_t codedMuxrate = 0;
     std::uint64_t codedFillBytes = 0;
+    RtmpStatus rtmp;
     // Ingest: the video flow's GPU copy (GPU_FLOWS).
     bool hasGpuFlow = false;
     GpuFlowStatus gpuFlow;
@@ -194,6 +211,9 @@ private:
     void run();
     // egress.source "coded": muxes the coded receivers' flows (src/media/coded_egress.cpp).
     void runCoded(class SrtLink& primary, class SrtLink& duplicate);
+    // rtmp.url set: the coded receivers' flows muxed into FLV and published to the RTMP server
+    // (src/media/rtmp_egress.cpp). Uses no SRT link.
+    void runRtmp();
 
     ChannelConfig config_;
     std::string encoderPref_;

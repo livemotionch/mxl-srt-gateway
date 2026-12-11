@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.1-lm.9
+
+### Features
+
+- **RTMP egress.** An egress channel with `"rtmp": {"url": "rtmp://host/app", "stream_key": "…"}` publishes its coded egress (`egress.source` `coded`) to an RTMP or RTMPS server (a CDN's ingest, YouTube, Twitch, Facebook, a restreamer) instead of sending MPEG-TS over SRT. It encodes nothing: FFmpeg's FLV muxer, which speaks RTMP and, with OpenSSL, RTMPS, carries the encoder's video (H.264, or HEVC as enhanced RTMP) and the first AAC stream of `egress.streams` (FLV has one audio track; the others stay out, `in_mux` false). The parameter sets of the IDR a connection starts at become the decoder configuration record, the ADTS header of the AAC frames the AudioSpecificConfig (the frames go raw). Each connection starts at a video sync point with timestamps from 0; a failed connect or a lost connection is retried after 1 s, doubling to 10 s; a change of the streams' codecs or rasters starts it again (after 1 s). The channel's `srt` and `backup` are not used (a backup is a second RTMP channel).
+- The stream key is a secret like the SRT passphrase: never logged, `stream_key_set` in the channel's JSON, the key itself only with `?secrets=1`; `"stream_key": null` keeps it, `""` clears it; `"rtmp": null` makes the channel an SRT egress again. The URL may also hold the key (an empty `stream_key`).
+- Status `protocol` (`srt`|`rtmp`) and, for an RTMP channel, `rtmp` (`server` without user info or key, `connected`, `connects`, `failures`, `last_error`, `last_error_at`, `bytes`, `bitrate_bps`, `video`, `audio`); `state` `connecting` until the server took the stream. The SRT `connected` and `bitrate_bps` (and their metrics) count the RTMP connection, `connect_failures`/`last_failure` its failures.
+- `tests/integration/rtmp_egress.sh`: an encoder's H.264 and two AAC tracks to an RTMP listener (FFmpeg), checked with ffprobe (FLV, H.264 + one AAC, 25 fps, decodes), then the listener goes away and comes back (the channel reconnects).
+
+### Changes
+
+- The coded receivers' readers are their own unit (`src/media/coded_inputs.cpp`), shared by the TS and the FLV mux.
+
 ## 1.5.1-lm.8
 
 ### Fixes

@@ -751,6 +751,24 @@ before.
 `tests/integration/coded_egress.sh` runs two encoders and two coded channels into
 srt-live-transmit recorders and checks the TS with ffprobe/ffmpeg.
 
+## RTMP egress (Livemotion)
+
+An egress channel with `rtmp` publishes its coded egress to an RTMP or RTMPS server instead of
+SRT (from 1.5.1-lm.9):
+
+```json
+{ "id": "youtube", "direction": "egress",
+  "rtmp": { "url": "rtmp://a.rtmp.youtube.com/live2", "stream_key": "xxxx-xxxx-xxxx-xxxx" },
+  "egress": { "source": "coded", "streams": [ { "receiver": "video" }, { "receiver": "audio-1" } ] } }
+```
+
+- FLV carries the video (H.264; HEVC as enhanced RTMP, which not every server takes) and one
+  AAC track: the first AAC stream of `streams`; other streams stay out (`in_mux` false).
+- The publish URL is `url/stream_key` (or `url` alone when it holds the key). The key is never
+  logged; the channel JSON says `stream_key_set`, `?secrets=1` returns it.
+- Status `rtmp`: `server`, `connected`, `connects`, `failures`, `last_error`, `bytes`,
+  `bitrate_bps`, `video`, `audio`. `srt` and `backup` are unused.
+
 ## Layout
 
 `src/` is the gateway, `web/` the Vue 3 UI embedded in the binary, `tests/`

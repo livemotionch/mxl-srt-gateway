@@ -449,6 +449,17 @@ corporate firewall. Therefore:
 - Reconnect handling: caller retries with backoff; the encoder keeps running so a
   reconnect starts at the next IDR within one GOP.
 
+### 6.6 RTMP output (Livemotion, 1.5.1-lm.9)
+
+- An egress channel with `rtmp.url` (`rtmp://` or `rtmps://`, the stream key in
+  `rtmp.stream_key`, appended as the last path element) publishes FLV to that server instead
+  of MPEG-TS over SRT. Only with `egress.source` `coded`: video H.264 or HEVC (enhanced RTMP),
+  audio the first AAC stream of `egress.streams` (one track). No backup link.
+- A connection starts at a video IDR (its parameter sets are the decoder configuration
+  record), timestamps from 0 ms; AAC frames go without their ADTS header, the
+  AudioSpecificConfig from it. Connect and each write time out (10 s, 5 s); a failure is
+  retried after 1 s, doubling to 10 s. Stream key: a secret (§7).
+
 ---
 
 ## 7. Web UI and API

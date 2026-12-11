@@ -1,4 +1,5 @@
 #include "coded/au.hpp"
+#include "coded/flv.hpp"
 #include "coded/interleave.hpp"
 #include "coded/tsfill.hpp"
 #include "config/config.hpp"
@@ -875,4 +876,46 @@ TEST_CASE("encoder document: A/V delays, live signature, history check")
     CHECK_THROWS_AS(encoder::parseDocument(R"({"video":{"delay_ms":1001}})"), encoder::DocumentError);
     CHECK_THROWS_AS(encoder::parseDocument(R"({"audio_tracks":[{"id":"a","layout":"mono","routes":[{"receiver":1,"channel":1}],"delay_ms":"x"}]})"),
         encoder::DocumentError);
+}
+
+TEST_CASE("FLV: an ADTS header becomes the AudioSpecificConfig, its length is stripped")
+{
+    // AAC-LC, 48 kHz, stereo, no CRC, frame of 300 bytes.
+    std::vector<std::uint8_t> frame(300, 0x11);
+    unsigned const length = 300;
+    frame[0] = 0xFF;
+    frame[1] = 0xF1;
+    frame[2] = static_cast<std::uint8_t>((1u << 6) | (3u << 2) | (2u >> 2));
+    frame[3] = static_cast<std::uint8_t>(((2u & 3u) << 6) | ((length >> 11) & 3u));
+    frame[4] = static_cast<std::uint8_t>((length >> 3) & 0xFFu);
+    frame[5] = static_cast<std::uint8_t>(((length & 7u) << 5) | 0x1Fu);
+    frame[6] = 0xFC;
+    AdtsHeader adts;
+    REQUIRE(parseAdts(frame.data(), frame.size(), &adts));
+    CHECK(adts.headerBytes == 7);
+    CHECK(adts.objectType == 2);
+    CHECK(adts.channelConfig == 2);
+    CHECK(adts.frameBytes == 300);
+    CHECK(adtsSampleRate(adts.frequencyIndex) == 48000);
+    // 00010 0011 0010 000 = 0x11 0x90 (AAC-LC, 48 kHz, stereo)
+    CHECK(audioSpecificConfig(adts) == std::vector<std::uint8_t>{0x11, 0x90});
+    CHECK_FALSE(parseAdts(frame.data(), 200, &adts)); // shorter than the frame
+    frame[0] = 0x00;
+    CHECK_FALSE(parseAdts(frame.data(), frame.size(), &adts));
+}
+
+TEST_CASE("FLV: the parameter sets of an IDR, Annex B")
+{
+    // H.264: AUD, SPS, PPS (3-byte start code), IDR slice.
+    std::vector<std::uint8_t> const au = {0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xAC, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+        0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00};
+    std::vector<std::uint8_t> const sets = {0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xAC, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80};
+    CHECK(annexBParameterSets("h264", au.data(), au.size()) == sets);
+    // A P frame has none.
+    std::vector<std::uint8_t> const p = {0, 0, 0, 1, 0x41, 0x9A, 0x20};
+    CHECK(annexBParameterSets("h264", p.data(), p.size()).empty());
+    // HEVC: VPS (32), SPS (33), PPS (34), IDR_W_RADL (19).
+    std::vector<std::uint8_t> const hevc = {0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0xC1, 0, 0, 0, 1, 0x26, 0x01, 0xAF};
+    std::vector<std::uint8_t> const hevcSets = {0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0xC1};
+    CHECK(annexBParameterSets("hevc", hevc.data(), hevc.size()) == hevcSets);
 }

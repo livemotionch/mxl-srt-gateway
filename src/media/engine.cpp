@@ -2079,6 +2079,11 @@ int writeEgress(void* opaque, std::uint8_t* buf, int size)
 void EgressPipeline::run()
 {
     ffmpegOnce();
+    if (config_.rtmp.enabled())
+    {
+        runRtmp();
+        return;
+    }
     SrtLink primary;
     SrtLink duplicate;
     primary.configure(config_.srt, config_.id);

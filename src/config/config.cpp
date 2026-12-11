@@ -178,6 +178,30 @@ picojson::value srtToJson(SrtEndpointConfig const& srt, bool includeSecrets)
     return picojson::value(obj);
 }
 
+RtmpConfig rtmpFromJson(picojson::value const& value, RtmpConfig fallback)
+{
+    RtmpConfig rtmp = fallback;
+    rtmp.url = json::fieldString(value, "url", rtmp.url);
+    // As the SRT passphrase: null or missing keeps it, "" clears it.
+    if (auto const key = json::field(value, "stream_key"))
+    {
+        rtmp.streamKey = json::asString(*key, "");
+    }
+    return rtmp;
+}
+
+picojson::value rtmpToJson(RtmpConfig const& rtmp, bool includeSecrets)
+{
+    picojson::object obj;
+    obj["url"] = picojson::value(rtmp.url);
+    obj["stream_key_set"] = picojson::value(!rtmp.streamKey.empty());
+    if (includeSecrets)
+    {
+        obj["stream_key"] = picojson::value(rtmp.streamKey);
+    }
+    return picojson::value(obj);
+}
+
 picojson::value routesToJson(AudioOutput const& output)
 {
     picojson::array routes;
@@ -440,44 +464,72 @@ void validateConfig(Config const& config)
         {
             error += channel.id + " direction must be ingest or egress; ";
         }
-        if (!oneOf(channel.srt.mode, {"caller", "listener", "rendezvous"}))
+        if (channel.rtmp.enabled())
         {
-            error += channel.id + " srt mode is invalid; ";
-        }
-        if (!oneOf(channel.srt.exposure, {"internal", "internet"}))
-        {
-            error += channel.id + " exposure must be internal or internet; ";
-        }
-        if (channel.srt.mode != "caller" && channel.srt.localPort != 0)
-        {
-            if (channel.srt.localPort < config.srtPortMin || channel.srt.localPort > config.srtPortMax)
+            // RTMP egress: the SRT endpoint is not used (SPECIFICATION.md §6.6).
+            std::string const& url = channel.rtmp.url;
+            if (channel.direction != "egress")
             {
-                error += channel.id + " listener port is outside SRT_PORT_RANGE; ";
+                error += channel.id + " rtmp is for egress channels only; ";
             }
-            if (!ports.emplace(channel.srt.localPort, channel.id).second)
+            if (url.rfind("rtmp://", 0) != 0 && url.rfind("rtmps://", 0) != 0)
             {
-                error += "listener port " + std::to_string(channel.srt.localPort) + " is used twice; ";
+                error += channel.id + " rtmp url must start with rtmp:// or rtmps://; ";
+            }
+            if (url.find_first_of(" \t\r\n") != std::string::npos || channel.rtmp.streamKey.find_first_of(" \t\r\n") != std::string::npos)
+            {
+                error += channel.id + " rtmp url and stream_key must not contain spaces; ";
+            }
+            if (channel.egress.source != "coded")
+            {
+                error += channel.id + " rtmp needs egress.source coded; ";
+            }
+            if (channel.backup.enabled)
+            {
+                error += channel.id + " rtmp has no backup link; ";
             }
         }
-        if (channel.srt.mode != "listener" && (channel.srt.remoteHost.empty() || channel.srt.remotePort <= 0))
+        else
         {
-            error += channel.id + " caller requires remote_host and remote_port; ";
-        }
-        if (channel.srt.exposure == "internet" && channel.srt.passphrase.empty())
-        {
-            error += channel.id + " internet exposure requires a passphrase; ";
-        }
-        if (channel.srt.exposure == "internet" && channel.srt.mode == "listener" && channel.srt.acceptedStreamIds.empty())
-        {
-            error += channel.id + " internet listener requires an accepted streamid list; ";
-        }
-        if (channel.srt.pbkeylen != 0 && channel.srt.pbkeylen != 16 && channel.srt.pbkeylen != 24 && channel.srt.pbkeylen != 32)
-        {
-            error += channel.id + " pbkeylen must be 0, 16, 24 or 32; ";
-        }
-        if (channel.srt.payloadSize < 100 || channel.srt.payloadSize > 1456)
-        {
-            error += channel.id + " payload size is invalid; ";
+            if (!oneOf(channel.srt.mode, {"caller", "listener", "rendezvous"}))
+            {
+                error += channel.id + " srt mode is invalid; ";
+            }
+            if (!oneOf(channel.srt.exposure, {"internal", "internet"}))
+            {
+                error += channel.id + " exposure must be internal or internet; ";
+            }
+            if (channel.srt.mode != "caller" && channel.srt.localPort != 0)
+            {
+                if (channel.srt.localPort < config.srtPortMin || channel.srt.localPort > config.srtPortMax)
+                {
+                    error += channel.id + " listener port is outside SRT_PORT_RANGE; ";
+                }
+                if (!ports.emplace(channel.srt.localPort, channel.id).second)
+                {
+                    error += "listener port " + std::to_string(channel.srt.localPort) + " is used twice; ";
+                }
+            }
+            if (channel.srt.mode != "listener" && (channel.srt.remoteHost.empty() || channel.srt.remotePort <= 0))
+            {
+                error += channel.id + " caller requires remote_host and remote_port; ";
+            }
+            if (channel.srt.exposure == "internet" && channel.srt.passphrase.empty())
+            {
+                error += channel.id + " internet exposure requires a passphrase; ";
+            }
+            if (channel.srt.exposure == "internet" && channel.srt.mode == "listener" && channel.srt.acceptedStreamIds.empty())
+            {
+                error += channel.id + " internet listener requires an accepted streamid list; ";
+            }
+            if (channel.srt.pbkeylen != 0 && channel.srt.pbkeylen != 16 && channel.srt.pbkeylen != 24 && channel.srt.pbkeylen != 32)
+            {
+                error += channel.id + " pbkeylen must be 0, 16, 24 or 32; ";
+            }
+            if (channel.srt.payloadSize < 100 || channel.srt.payloadSize > 1456)
+            {
+                error += channel.id + " payload size is invalid; ";
+            }
         }
         if (!allowedRaster(channel.target.width, channel.target.height) || !allowedInterlace(channel.target))
         {
@@ -1183,6 +1235,33 @@ std::string channelAudioDocument(ChannelConfig const& channel)
     return picojson::value(out).serialize();
 }
 
+std::string rtmpPublishUrl(RtmpConfig const& rtmp)
+{
+    if (rtmp.streamKey.empty())
+    {
+        return rtmp.url;
+    }
+    return rtmp.url + (!rtmp.url.empty() && rtmp.url.back() == '/' ? "" : "/") + rtmp.streamKey;
+}
+
+std::string rtmpServerLabel(RtmpConfig const& rtmp)
+{
+    // rtmp://user:pass@host/app -> rtmp://host/app
+    auto const scheme = rtmp.url.find("://");
+    if (scheme == std::string::npos)
+    {
+        return rtmp.url;
+    }
+    auto const hostStart = scheme + 3;
+    auto const pathStart = rtmp.url.find('/', hostStart);
+    auto const at = rtmp.url.rfind('@', pathStart == std::string::npos ? std::string::npos : pathStart);
+    if (at == std::string::npos || at < hostStart)
+    {
+        return rtmp.url;
+    }
+    return rtmp.url.substr(0, hostStart) + rtmp.url.substr(at + 1);
+}
+
 std::string channelToJson(ChannelConfig const& channel, bool includeSecrets)
 {
     picojson::object obj;
@@ -1191,6 +1270,10 @@ std::string channelToJson(ChannelConfig const& channel, bool includeSecrets)
     obj["direction"] = picojson::value(channel.direction);
     obj["enabled"] = picojson::value(channel.enabled);
     obj["srt"] = srtToJson(channel.srt, includeSecrets);
+    if (channel.rtmp.enabled() || !channel.rtmp.streamKey.empty())
+    {
+        obj["rtmp"] = rtmpToJson(channel.rtmp, includeSecrets);
+    }
     picojson::object backup;
     backup["enabled"] = picojson::value(channel.backup.enabled);
     backup["endpoint"] = srtToJson(channel.backup.endpoint, includeSecrets);
@@ -1312,6 +1395,12 @@ ChannelConfig channelFromJson(std::string const& text, ChannelConfig const* prev
     if (json::has(root, "srt"))
     {
         channel.srt = srtFromJson(json::fieldValue(root, "srt"), channel.srt);
+    }
+    // "rtmp": null is no RTMP (an SRT egress again).
+    if (json::has(root, "rtmp"))
+    {
+        auto const rtmp = json::field(root, "rtmp");
+        channel.rtmp = rtmp ? rtmpFromJson(*rtmp, channel.rtmp) : RtmpConfig{};
     }
     if (json::has(root, "backup"))
     {

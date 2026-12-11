@@ -567,7 +567,8 @@ std::string ChannelManager::channelJson(std::string const& id, bool wrapped) con
         << ",\"audio\":" << status.avResyncsAudio << "}" << ",\"decode_fps\":" << status.decodeFps << ",\"codec_delay_ms\":" << status.codecDelayMs
         << ",\"encode_fps\":" << status.encodeFps << ",\"failover_active\":" << (status.failover ? "true" : "false") << ",\"timecode\":\""
         << jsonEscape(status.timecode) << "\",\"request\":\"" << jsonEscape(status.request) << "\",\"peer_url\":\""
-        << jsonEscape(peerUrl(channel.srt, config.hostAddress, false, config.peerUrlHost)) << "\",\"connect_failures\":" << status.connectFailure.total
+        << jsonEscape(channel.rtmp.enabled() ? std::string() : peerUrl(channel.srt, config.hostAddress, false, config.peerUrlHost))
+        << "\",\"protocol\":\"" << (channel.rtmp.enabled() ? "rtmp" : "srt") << "\",\"connect_failures\":" << status.connectFailure.total
         << ",\"last_failure\":\"" << jsonEscape(status.connectFailure.reason) << "\",\"last_failure_at\":\"" << jsonEscape(status.connectFailure.at)
         << "\",\"srt\":{\"rtt_ms\":" << status.srt.rttMs
         << ",\"loss\":" << status.srt.pktLoss << ",\"retrans\":" << status.srt.pktRetrans << ",\"drop\":" << status.srt.pktDrop
@@ -635,6 +636,16 @@ std::string ChannelManager::channelJson(std::string const& id, bool wrapped) con
                 << "}";
         }
         out << "]";
+    }
+    if (channel.rtmp.enabled())
+    {
+        // RTMP egress (Livemotion): the server, never the stream key.
+        auto const& r = status.rtmp;
+        out << ",\"rtmp\":{\"server\":\"" << jsonEscape(rtmpServerLabel(channel.rtmp)) << "\",\"stream_key_set\":"
+            << (channel.rtmp.streamKey.empty() ? "false" : "true") << ",\"connected\":" << (r.connected ? "true" : "false") << ",\"connects\":" << r.connects
+            << ",\"failures\":" << r.failures << ",\"last_error\":\"" << jsonEscape(r.lastError) << "\",\"last_error_at\":\"" << jsonEscape(r.lastErrorAt)
+            << "\",\"bytes\":" << r.bytes << ",\"bitrate_bps\":" << r.bitrateBps << ",\"video\":\"" << jsonEscape(r.video) << "\",\"audio\":\""
+            << jsonEscape(r.audio) << "\"}";
     }
     if (status.hasGpuFlow)
     {

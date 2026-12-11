@@ -45,6 +45,7 @@ set(SRTGW_CORE_SOURCES
     src/coded/au.cpp
     src/coded/interleave.cpp
     src/coded/tsfill.cpp
+    src/coded/flv.cpp
     src/encoder/document.cpp
 )
 
@@ -95,6 +96,8 @@ if(SRTGW_HAVE_MEDIA)
         src/media/engine.cpp
         src/media/encode.cpp
         src/media/coded_egress.cpp
+        src/media/coded_inputs.cpp
+        src/media/rtmp_egress.cpp
         src/media/cuda_convert.cpp
         src/media/gpu_flow.cpp
         src/channel/runtime.cpp

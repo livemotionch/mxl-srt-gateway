@@ -442,6 +442,43 @@ TEST_CASE("internet listener without a passphrase or streamid is rejected")
     CHECK(masked.find("passphrase_set") != std::string::npos);
 }
 
+TEST_CASE("an RTMP egress: url and stream key, no SRT endpoint, the key kept secret")
+{
+    std::string const doc = "{\"id\":\"yt\",\"direction\":\"egress\",\"rtmp\":{\"url\":\"rtmp://a.rtmp.youtube.com/live2\",\"stream_key\":\"abcd-efgh-1234\"},"
+                            "\"egress\":{\"source\":\"coded\",\"streams\":[{\"receiver\":\"video\"},{\"receiver\":\"audio-1\"}]}}";
+    auto const channel = channelFromJson(doc, nullptr);
+    CHECK(channel.rtmp.enabled());
+    CHECK(rtmpPublishUrl(channel.rtmp) == "rtmp://a.rtmp.youtube.com/live2/abcd-efgh-1234");
+    // No SRT caller check (no remote host): it loads.
+    auto const loaded = loadFromSources({}, "[" + channelToJson(channel, true) + "]", {});
+    REQUIRE(loaded.config.channels.size() == 1);
+    CHECK(loaded.config.channels[0].rtmp.streamKey == "abcd-efgh-1234");
+    auto const masked = channelToJson(channel, false);
+    CHECK(masked.find("abcd-efgh") == std::string::npos);
+    CHECK(masked.find("\"stream_key_set\":true") != std::string::npos);
+    // A null stream key keeps it, "" clears it; "rtmp": null makes it an SRT egress again.
+    CHECK(channelFromJson("{\"rtmp\":{\"stream_key\":null}}", &channel).rtmp.streamKey == "abcd-efgh-1234");
+    CHECK(channelFromJson("{\"rtmp\":{\"stream_key\":\"\"}}", &channel).rtmp.streamKey.empty());
+    CHECK_FALSE(channelFromJson("{\"rtmp\":null}", &channel).rtmp.enabled());
+    // A trailing slash, and no key at all.
+    CHECK(rtmpPublishUrl(RtmpConfig{"rtmps://live.example.net:443/app/", "k"}) == "rtmps://live.example.net:443/app/k");
+    CHECK(rtmpPublishUrl(RtmpConfig{"rtmp://h/app/key", ""}) == "rtmp://h/app/key");
+    CHECK(rtmpServerLabel(RtmpConfig{"rtmp://user:pw@h:1935/app", "k"}) == "rtmp://h:1935/app");
+    CHECK(rtmpServerLabel(RtmpConfig{"rtmp://h/app", "k"}) == "rtmp://h/app");
+}
+
+TEST_CASE("an RTMP egress needs an rtmp(s) url, coded streams, no backup, and is never an ingest")
+{
+    auto load = [](std::string const& doc) { return loadFromSources({}, "[" + channelToJson(channelFromJson(doc, nullptr), true) + "]", {}); };
+    std::string const coded = ",\"egress\":{\"source\":\"coded\",\"streams\":[{\"receiver\":\"video\"}]}";
+    CHECK_NOTHROW(load("{\"id\":\"o\",\"direction\":\"egress\",\"rtmp\":{\"url\":\"rtmps://h/app\"}" + coded + "}"));
+    CHECK_THROWS_AS(load("{\"id\":\"o\",\"direction\":\"egress\",\"rtmp\":{\"url\":\"http://h/app\"}" + coded + "}"), ConfigError);
+    CHECK_THROWS_AS(load("{\"id\":\"o\",\"direction\":\"egress\",\"rtmp\":{\"url\":\"rtmp://h/app\",\"stream_key\":\"a b\"}" + coded + "}"), ConfigError);
+    CHECK_THROWS_AS(load("{\"id\":\"o\",\"direction\":\"egress\",\"rtmp\":{\"url\":\"rtmp://h/app\"}}"), ConfigError);
+    CHECK_THROWS_AS(load("{\"id\":\"o\",\"direction\":\"egress\",\"rtmp\":{\"url\":\"rtmp://h/app\"},\"backup\":{\"enabled\":true}" + coded + "}"), ConfigError);
+    CHECK_THROWS_AS(load("{\"id\":\"o\",\"direction\":\"ingest\",\"rtmp\":{\"url\":\"rtmp://h/app\"}}"), ConfigError);
+}
+
 TEST_CASE("listener ports must sit inside the configured range")
 {
     auto channel = defaultIngest("in", 80);

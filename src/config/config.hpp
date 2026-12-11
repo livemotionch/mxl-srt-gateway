@@ -95,6 +95,22 @@ struct EgressSettings
     int readOffsetGrains = 2;
 };
 
+// RTMP egress (Livemotion): the coded egress muxed into FLV and published to an RTMP or RTMPS
+// server instead of sent over SRT (SPECIFICATION.md §6.6). Empty url: an SRT egress.
+struct RtmpConfig
+{
+    // rtmp://host[:port]/app[/instance] or rtmps://…; the stream key goes after it.
+    std::string url;
+    // Secret like the SRT passphrase: never logged, returned only with secrets.
+    std::string streamKey;
+    [[nodiscard]] bool enabled() const { return !url.empty(); }
+};
+
+// The URL the muxer publishes to: url/stream_key.
+std::string rtmpPublishUrl(RtmpConfig const& rtmp);
+// The server for status and logs: the url without user info (never the stream key).
+std::string rtmpServerLabel(RtmpConfig const& rtmp);
+
 struct ChannelConfig
 {
     std::string id;
@@ -102,6 +118,8 @@ struct ChannelConfig
     std::string direction = "ingest";
     bool enabled = true;
     SrtEndpointConfig srt;
+    // Egress only: set, the channel publishes over RTMP instead of SRT (srt and backup unused).
+    RtmpConfig rtmp;
     BackupConfig backup;
     ProgramSelect program;
     VideoFormat target;
