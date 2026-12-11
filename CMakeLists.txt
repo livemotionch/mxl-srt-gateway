@@ -35,6 +35,7 @@ set(SRTGW_CORE_SOURCES
     src/media/slate.cpp
     src/media/gpu_input.cpp
     src/srt/access.cpp
+    src/srt/caller_queue.cpp
     src/srt/url.cpp
     src/mxl/domain_files.cpp
     src/config/config.cpp
@@ -93,6 +94,7 @@ endif()
 if(SRTGW_HAVE_MEDIA)
     add_library(srtgw-media STATIC
         src/srt/socket.cpp
+        src/srt/fanout.cpp
         src/media/engine.cpp
         src/media/encode.cpp
         src/media/coded_egress.cpp

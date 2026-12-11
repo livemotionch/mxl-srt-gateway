@@ -573,7 +573,25 @@ std::string ChannelManager::channelJson(std::string const& id, bool wrapped) con
         << "\",\"srt\":{\"rtt_ms\":" << status.srt.rttMs
         << ",\"loss\":" << status.srt.pktLoss << ",\"retrans\":" << status.srt.pktRetrans << ",\"drop\":" << status.srt.pktDrop
         << ",\"bitrate_bps\":" << status.srt.bitrateBps << ",\"buffer_ms\":" << status.srt.bufferMs << ",\"connected\":"
-        << (status.srt.connected ? "true" : "false") << ",\"streamid\":\"" << jsonEscape(status.srt.streamId) << "\"},\"meters\":[";
+        << (status.srt.connected ? "true" : "false") << ",\"streamid\":\"" << jsonEscape(status.srt.streamId) << "\"";
+    if (channel.direction == "egress" && channel.srt.mode == "listener" && !channel.rtmp.enabled())
+    {
+        // The callers (srt.max_callers, Livemotion 1.5.1-lm.10).
+        auto const& n = status.callerCounters;
+        out << ",\"max_callers\":" << channel.srt.maxCallers << ",\"callers_connected\":" << status.callers.size() << ",\"callers_accepted\":" << n.accepted
+            << ",\"callers_rejected_full\":" << n.rejectedFull << ",\"callers_dropped\":{\"behind\":" << n.droppedBehind << ",\"lost\":" << n.droppedLost
+            << "},\"callers\":[";
+        for (std::size_t i = 0; i < status.callers.size(); ++i)
+        {
+            auto const& c = status.callers[i];
+            out << (i != 0 ? "," : "") << "{\"peer\":\"" << jsonEscape(c.peer) << "\",\"streamid\":\"" << jsonEscape(c.streamId) << "\",\"connected_at\":\""
+                << jsonEscape(c.connectedAt) << "\",\"connected_s\":" << c.connectedS << ",\"rtt_ms\":" << c.rttMs << ",\"loss\":" << c.pktLoss
+                << ",\"retrans\":" << c.pktRetrans << ",\"drop\":" << c.pktDrop << ",\"bitrate_bps\":" << c.bitrateBps << ",\"buffer_ms\":" << c.bufferMs
+                << ",\"queue_ms\":" << c.queueMs << ",\"queue_bytes\":" << c.queueBytes << ",\"sent_bytes\":" << c.sentBytes << "}";
+        }
+        out << "]";
+    }
+    out << "},\"meters\":[";
     for (std::size_t i = 0; i < status.meters.size(); ++i)
     {
         if (i != 0)
@@ -741,6 +759,13 @@ ProcessMetrics ChannelManager::metrics() const
         for (auto const& coded : status.coded)
         {
             item.codedInputs.emplace_back(coded.receiver, coded.state == "up" ? 1 : 0);
+        }
+        if (status.hasCallers)
+        {
+            item.hasCallers = true;
+            item.maxCallers = status.maxCallers;
+            item.callers = status.callers;
+            item.callerCounters = status.callerCounters;
         }
         metrics.channels.push_back(std::move(item));
     }

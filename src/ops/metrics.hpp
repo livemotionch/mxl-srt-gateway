@@ -1,5 +1,7 @@
 #pragma once
 
+#include "srt/fanout.hpp"
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -53,6 +55,11 @@ struct ChannelMetrics
     std::string targetFormat;
     // Coded egress: (stream, up).
     std::vector<std::pair<std::string, int>> codedInputs;
+    // Egress listener: its callers (srt.max_callers).
+    bool hasCallers = false;
+    int maxCallers = 1;
+    std::vector<SrtCallerStatus> callers;
+    FanoutCounters callerCounters;
     // Ingest: the video flow's GPU copy (GPU_FLOWS).
     bool hasGpuFlow = false;
     int gpuFlowActive = 0;

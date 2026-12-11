@@ -115,6 +115,28 @@ std::string renderMetrics(ProcessMetrics const& metrics)
             out << "mxl_srt_gateway_gpu_flow_ms{channel=\"" << id << "\",step=\"copy\"} " << channel.gpuFlowCopyMs << "\n";
             out << "mxl_srt_gateway_gpu_flow_ms{channel=\"" << id << "\",step=\"host\"} " << channel.gpuFlowHostMs << "\n";
         }
+        if (channel.hasCallers)
+        {
+            gauge(out, "srt_callers", id, static_cast<double>(channel.callers.size()));
+            gauge(out, "srt_max_callers", id, channel.maxCallers);
+            auto const& n = channel.callerCounters;
+            counter(out, "srt_callers_accepted_total", id, n.accepted);
+            counter(out, "srt_callers_rejected_full_total", id, n.rejectedFull);
+            out << "mxl_srt_gateway_srt_callers_dropped_total{channel=\"" << id << "\",reason=\"behind\"} " << n.droppedBehind << "\n";
+            out << "mxl_srt_gateway_srt_callers_dropped_total{channel=\"" << id << "\",reason=\"lost\"} " << n.droppedLost << "\n";
+            for (auto const& c : channel.callers)
+            {
+                auto const l = std::string("{channel=\"") + id + "\",caller=\"" + c.peer + "\"} ";
+                out << "mxl_srt_gateway_srt_caller_rtt_ms" << l << c.rttMs << "\n";
+                out << "mxl_srt_gateway_srt_caller_pkt_loss_total" << l << c.pktLoss << "\n";
+                out << "mxl_srt_gateway_srt_caller_pkt_retrans_total" << l << c.pktRetrans << "\n";
+                out << "mxl_srt_gateway_srt_caller_pkt_drop_total" << l << c.pktDrop << "\n";
+                out << "mxl_srt_gateway_srt_caller_bitrate_bps" << l << c.bitrateBps << "\n";
+                out << "mxl_srt_gateway_srt_caller_buffer_ms" << l << c.bufferMs << "\n";
+                out << "mxl_srt_gateway_srt_caller_queue_ms" << l << c.queueMs << "\n";
+                out << "mxl_srt_gateway_srt_caller_connected_seconds" << l << c.connectedS << "\n";
+            }
+        }
         for (auto const& [stream, upValue] : channel.codedInputs)
         {
             out << "mxl_srt_gateway_egress_coded_input_up{channel=\"" << id << "\",stream=\"" << stream << "\"} " << upValue << "\n";

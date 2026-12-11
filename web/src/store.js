@@ -201,6 +201,7 @@ function blankEndpoint(mode) {
     connect_timeout_ms: 3000,
     peer_allow: [],
     exposure: "internal",
+    max_callers: 1,
   };
 }
 

@@ -161,7 +161,7 @@ runtime (only that channel reconnects). Rendezvous mode is optional.
   stays. A sender killed without an SRT shutdown is
   only noticed after SRT's 5 s idle timeout. While the peer has been silent for
   less than 1 s a waiting caller is left queued, not rejected. An egress
-  listener does not replace its peer.
+  listener does not replace its peer; it can serve several callers (§6.3).
 - Reconnect: caller retries with backoff (1 s → 10 s); listener keeps listening.
   Every new connection is a new stream for the ingest: the bytes left from the
   old one are dropped and the demuxer and decoders start again
@@ -448,6 +448,19 @@ corporate firewall. Therefore:
   destination (duplicate output to a backup receiver).
 - Reconnect handling: caller retries with backoff; the encoder keeps running so a
   reconnect starts at the next IDR within one GOP.
+- **Several callers on one listener** (`srt.max_callers`, 1–64, default 1;
+  Livemotion 1.5.1-lm.10). Each caller gets the same TS from the moment it
+  connects; the raw egress makes its next frame an IDR for it. The mux hands each
+  TS chunk to the fan-out, which copies it into one queue per caller and never
+  waits on SRT; a sender thread per caller drains its queue. A caller whose
+  oldest chunk is older than 2 × `latency_ms` (at least 1 s; 64 MiB at most) is
+  dropped (`srt_caller_dropped`, `behind`), one whose link breaks or that hangs up
+  as `lost`; the others are not touched. While `max_callers` are connected a
+  further caller that passes the access checks (§5.7) is turned away
+  (`srt_rejected`, `max_callers`). The fan-out sits where the TS leaves the mux,
+  so every egress source has it. Above 1 only for an egress listener. With 1: one
+  peer, a second is turned away as `second_peer`. Status `srt.callers` and
+  per-caller metrics (§9).
 
 ### 6.6 RTMP output (Livemotion, 1.5.1-lm.9)
 
@@ -627,7 +640,14 @@ connect attempts of a caller or rendezvous main link), the GPU copy of an
 ingest's video flow (§5.2): `gpu_flow_active`, `gpu_flow_grains_total`,
 `gpu_flow_host_grains_total` (label `written` `true` or `false`),
 `gpu_flow_slots`, `gpu_flow_grows_total`, `gpu_flow_ms` (label `step`
-`convert`, `copy`, `host`), plus process. No GPU gauges (removed in 1.4.2): each read ran `nvidia-smi`,
+`convert`, `copy`, `host`), an egress listener's callers (§6.3): `srt_callers`,
+`srt_max_callers`, `srt_callers_accepted_total`, `srt_callers_rejected_full_total`,
+`srt_callers_dropped_total` (label `reason` `behind` or `lost`) and per caller
+(label `caller` = `<ip>:<port>`) `srt_caller_rtt_ms`, `srt_caller_pkt_loss_total`,
+`srt_caller_pkt_retrans_total`, `srt_caller_pkt_drop_total`,
+`srt_caller_bitrate_bps`, `srt_caller_buffer_ms`, `srt_caller_queue_ms`,
+`srt_caller_connected_seconds`, plus process. An egress's `srt_pkt_loss_total`,
+`srt_pkt_drop_total` and `srt_buffer_ms` are the sender's (1.5.1-lm.10). No GPU gauges (removed in 1.4.2): each read ran `nvidia-smi`,
 which adds load on the GPU's management processor (GSP); the node's DCGM
 exporter has GPU memory, NVENC/NVDEC utilisation, temperature and clocks.
 Each open of a video decoder or encoder logs `codec_opened` with `channel`,

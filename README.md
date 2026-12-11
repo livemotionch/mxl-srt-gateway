@@ -48,6 +48,7 @@ tests/integration/startup.sh ./build/mxl-srt-gateway
 tests/integration/stop.sh ./build/mxl-srt-gateway
 tests/integration/avsync.sh ./build/mxl-srt-gateway
 tests/integration/egress_gaps.sh ./build/mxl-srt-gateway
+tests/integration/multi_caller.sh ./build/mxl-srt-gateway
 ```
 
 Pins, recorded in `IMPLEMENTATION_PLAN.md`:
@@ -436,6 +437,35 @@ neither `egress.audio_tracks` nor `egress.audio_preset` keeps the channel
 default, 8 stereo AAC tracks of MXL channels 1–16 (`8x-stereo-aac`); on the
 lab host those 8 encoders take about 0.9 of a core in the egress loop. Set
 `audio_preset` (`stereo` is one track of channels 1–2) or the tracks.
+
+## Several callers on one egress listener (`srt.max_callers`, Livemotion)
+
+An egress in listener mode can serve up to `srt.max_callers` callers at once
+(1–64, default 1), as an SRT exchange does: each gets the same TS from the moment
+it connects.
+
+```json
+{"id": "xchg", "direction": "egress",
+ "srt": {"mode": "listener", "local_port": 9010, "latency_ms": 200, "max_callers": 8,
+         "passphrase": "…", "accepted_streamids": ["partner-a", "partner-b"]}}
+```
+
+- One queue and sender thread per caller: the mux never waits on SRT. A caller
+  that falls behind (its oldest queued chunk older than 2 × `latency_ms`, at
+  least 1 s) is dropped, so a slow or frozen receiver neither holds up nor drops
+  the others; a caller whose link breaks is dropped too. Either can call again.
+- Passphrase, `accepted_streamids`, `peer_allow` and the attempt limiter apply to
+  every caller. With `max_callers` connected, the next one is turned away
+  (`srt_rejected`, reason `max_callers`).
+- The raw egress starts a new caller with an IDR; the coded egress passes the
+  encoder's GOP, so a new caller decodes from the next keyframe.
+- `GET /api/v1/channels/:id/status`: `srt.callers` (peer, stream id, RTT,
+  loss, retransmits, drops, bitrate, SRT buffer, the gateway's queue), `max_callers`,
+  `callers_connected`, `callers_rejected_full`, `callers_dropped` {behind, lost}.
+  The channel's `srt` figures are the callers' together (highest RTT, summed bitrate).
+- Metrics `mxl_srt_gateway_srt_callers`, `…_srt_caller_*{caller="<ip>:<port>"}`
+  (SPECIFICATION §9).
+- Every caller costs one copy of the stream's bandwidth on the uplink.
 
 ## Caller failures and the peer URL
 

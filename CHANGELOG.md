@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.5.1-lm.10
+
+### Features
+
+- **An egress listener serves several callers at once (`srt.max_callers`, 1–64, default 1).** Each caller gets the same TS from the moment it connects (the raw egress makes its next frame an IDR; the coded egress passes the encoder's GOP, so a new caller decodes from the next IDR). The mux hands every TS chunk to `SrtFanout`, which copies it into one queue per caller and never waits on SRT; one sender thread per caller drains its queue. A caller whose oldest queued chunk is older than twice the SRT latency (at least 1 s; 64 MiB at most) has fallen behind and is dropped (`srt_caller_dropped`, reason `behind`); one whose link breaks or that hangs up is dropped as `lost`. The other callers go on undisturbed. While `max_callers` are connected, a further caller that passes the access checks is turned away (`srt_rejected`, reason `max_callers`). Passphrase, `accepted_streamids`, `peer_allow` and the attempt limiter apply to each caller as to the single one. It works for every egress source (raw and coded) since it sits where the TS leaves the mux; a later source (the relay of lm-mxl-stack's `docs/srt-passthrough.md`) gets it the same way. `max_callers` above 1 needs an egress in listener mode (else the channel is refused). With 1 nothing changes: one peer, a second is turned away as `second_peer`.
+- Status `srt`: `max_callers`, `callers_connected`, `callers_accepted`, `callers_rejected_full`, `callers_dropped` {`behind`, `lost`} and `callers` (per caller: `peer`, `streamid`, `connected_at`, `connected_s`, `rtt_ms`, `loss`, `retrans`, `drop`, `bitrate_bps`, `buffer_ms`, `queue_ms`, `queue_bytes`, `sent_bytes`), for every egress listener (with one caller: the peer while connected). With several callers the channel's own `srt` figures are the callers' together: connected while any is, the first caller's peer, the highest RTT and buffer, the summed bitrate, and loss, retransmits and drops summed over every caller since the channel started.
+- Metrics for an egress listener: `srt_callers`, `srt_max_callers`, `srt_callers_accepted_total`, `srt_callers_rejected_full_total`, `srt_callers_dropped_total{reason}` and per caller (label `caller` = `<ip>:<port>`) `srt_caller_rtt_ms`, `srt_caller_pkt_loss_total`, `srt_caller_pkt_retrans_total`, `srt_caller_pkt_drop_total`, `srt_caller_bitrate_bps`, `srt_caller_buffer_ms`, `srt_caller_queue_ms`, `srt_caller_connected_seconds`.
+- Web UI: "Callers at most" for an egress listener; the Status tab lists the callers.
+- `tests/integration/multi_caller.sh`: four ffmpeg callers, one killed, one frozen (SIGSTOP), a fifth turned away; the two others get every frame without a PTS gap.
+
+### Fixes
+
+- An egress's SRT loss, drops and buffer read the sender's counters (`pktSndLossTotal`, `pktSndDropTotal`, `msSndBuf`); they read the receiver's before, which are always 0 on a link that only sends.
+
 ## 1.5.1-lm.9
 
 ### Features

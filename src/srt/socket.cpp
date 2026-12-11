@@ -280,7 +280,7 @@ ConnectFailure SrtLink::failures() const
     return failures_.last();
 }
 
-bool SrtLink::acceptOne(std::atomic<bool> const& stop, AttemptLimiter& limiter)
+bool SrtLink::bindListener(int backlog)
 {
     if (listenFd_ < 0 && !openSocket(true))
     {
@@ -324,9 +324,18 @@ bool SrtLink::acceptOne(std::atomic<bool> const& stop, AttemptLimiter& limiter)
             return false;
         }
     }
-    if (srt_listen(listenFd_, 2) == SRT_ERROR && srt_getlasterror(nullptr) != SRT_EBOUNDSOCK)
+    if (srt_listen(listenFd_, backlog) == SRT_ERROR && srt_getlasterror(nullptr) != SRT_EBOUNDSOCK)
     {
         // srt_listen on an already listening socket returns an error; ignore that case.
+    }
+    return true;
+}
+
+bool SrtLink::acceptOne(std::atomic<bool> const& stop, AttemptLimiter& limiter)
+{
+    if (!bindListener(2))
+    {
+        return false;
     }
     int const eid = listenEid_;
     while (!stop.load() && !gInterrupted.load())
@@ -357,6 +366,8 @@ bool SrtLink::acceptOne(std::atomic<bool> const& stop, AttemptLimiter& limiter)
         stats_.connected = true;
         stats_.peer = peerText;
         stats_.streamId = streamId;
+        stats_.connectedAt = utcNowIso();
+        stats_.connectedMonoMs = monoNowMs();
         log::info("srt_connected", {{"channel", channelId_}, {"peer", stats_.peer}, {"mode", config_.mode}});
         return true;
     }
@@ -423,6 +434,8 @@ bool SrtLink::takeOverPending(AttemptLimiter& limiter)
         stats_.connected = true;
         stats_.peer = peerText;
         stats_.streamId = streamId;
+        stats_.connectedAt = utcNowIso();
+        stats_.connectedMonoMs = monoNowMs();
     }
     if (old >= 0)
     {
@@ -515,6 +528,8 @@ bool SrtLink::establish(std::atomic<bool> const& stop, AttemptLimiter& limiter)
     stats_.connected = true;
     stats_.peer = peerOf(dataFd_);
     stats_.streamId = config_.streamId;
+    stats_.connectedAt = utcNowIso();
+    stats_.connectedMonoMs = monoNowMs();
     std::vector<log::Field> fields{{"channel", channelId_}, {"peer", stats_.peer}, {"mode", config_.mode}};
     if (auto const failed = failures_.connected(); failed > 0)
     {
@@ -534,6 +549,8 @@ void SrtLink::closeData()
         dataFd_ = -1;
     }
     stats_.connected = false;
+    stats_.connectedAt.clear();
+    stats_.connectedMonoMs = 0;
 }
 
 void SrtLink::closeAll()
@@ -546,7 +563,10 @@ void SrtLink::closeAll()
         listen = listenFd_;
         dataFd_ = -1;
         listenFd_ = -1;
+        listening_ = false;
         stats_.connected = false;
+        stats_.connectedAt.clear();
+        stats_.connectedMonoMs = 0;
     }
     if (data >= 0)
     {
@@ -671,12 +691,14 @@ SrtStats SrtLink::stats() const
         if (srt_bstats(dataFd_, &perf, 0) != SRT_ERROR)
         {
             copy.rttMs = perf.msRTT;
-            copy.pktLoss = static_cast<std::uint64_t>(std::max(0, perf.pktRcvLossTotal));
+            // A link carries one direction: the receiver's counters on an ingest, the sender's
+            // on an egress (whose loss and drops read 0 before 1.5.1-lm.10).
+            copy.pktLoss = static_cast<std::uint64_t>(std::max(0, perf.pktRcvLossTotal) + std::max(0, perf.pktSndLossTotal));
             copy.pktRetrans = static_cast<std::uint64_t>(std::max(0, perf.pktRetransTotal));
-            copy.pktDrop = static_cast<std::uint64_t>(std::max(0, perf.pktRcvDropTotal));
+            copy.pktDrop = static_cast<std::uint64_t>(std::max(0, perf.pktRcvDropTotal) + std::max(0, perf.pktSndDropTotal));
             double const mbps = perf.mbpsRecvRate > 0 ? perf.mbpsRecvRate : perf.mbpsSendRate;
             copy.bitrateBps = mbps * 1000000.0;
-            copy.bufferMs = perf.msRcvBuf;
+            copy.bufferMs = std::max(perf.msRcvBuf, perf.msSndBuf);
             copy.connected = true;
         }
     }
@@ -687,5 +709,74 @@ bool SrtLink::connected() const
 {
     std::lock_guard const lock{mutex_};
     return dataFd_ >= 0 && stats_.connected;
+}
+
+bool SrtLink::listen(int backlog)
+{
+    if (listenFd_ >= 0 && listening_)
+    {
+        return true;
+    }
+    listening_ = bindListener(backlog);
+    return listening_;
+}
+
+int SrtLink::acceptCaller(AttemptLimiter& limiter, int timeoutMs, std::function<bool()> const& full, std::string* peerText, std::string* streamId)
+{
+    if (listenFd_ < 0 || listenEid_ < 0)
+    {
+        listening_ = false;
+        return -1;
+    }
+    SRTSOCKET ready[4] = {};
+    int readyCount = 4;
+    int writeCount = 0;
+    int const waited = srt_epoll_wait(listenEid_, ready, &readyCount, nullptr, &writeCount, timeoutMs, nullptr, nullptr, nullptr, nullptr);
+    if (waited == SRT_ERROR)
+    {
+        if (srt_getlasterror(nullptr) != SRT_ETIMEOUT)
+        {
+            // The epoll is gone (interruptSrt() closed the link): listen again.
+            listening_ = false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::max(timeoutMs, 20)));
+        }
+        return -1;
+    }
+    int const client = acceptChecked(limiter, nullptr, peerText, streamId);
+    if (client < 0 || !full || !full())
+    {
+        return client;
+    }
+    auto const colon = peerText->rfind(':');
+    limiter.record(colon == std::string::npos ? *peerText : peerText->substr(0, colon), monoNowMs());
+    logReject(*peerText, "max_callers");
+    srt_close(client);
+    return -2;
+}
+
+bool SrtLink::senderStats(SrtCallerStatus* out) const
+{
+    std::lock_guard const lock{mutex_};
+    if (stats_.connectedMonoMs > 0)
+    {
+        out->connectedS = static_cast<double>(monoNowMs() - stats_.connectedMonoMs) / 1000.0;
+    }
+    return srtgw::senderStats(dataFd_, out);
+}
+
+bool senderStats(int fd, SrtCallerStatus* out)
+{
+    SRT_TRACEBSTATS perf{};
+    if (fd < 0 || srt_bstats(fd, &perf, 0) == SRT_ERROR)
+    {
+        return false;
+    }
+    out->rttMs = perf.msRTT;
+    out->pktLoss = static_cast<std::uint64_t>(std::max(0, perf.pktSndLossTotal));
+    out->pktRetrans = static_cast<std::uint64_t>(std::max(0, perf.pktRetransTotal));
+    out->pktDrop = static_cast<std::uint64_t>(std::max(0, perf.pktSndDropTotal));
+    out->bitrateBps = perf.mbpsSendRate * 1000000.0;
+    out->bufferMs = perf.msSndBuf;
+    return true;
 }
 } // namespace srtgw

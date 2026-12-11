@@ -37,7 +37,13 @@ struct SrtEndpointConfig
     int connectTimeoutMs = 3000;
     std::vector<std::string> peerAllow;
     std::string exposure = "internal";
+    // Egress listener: how many callers it serves at once, each with the same TS (SrtFanout;
+    // 1-64). 1: one peer, a second one is turned away as `second_peer` (as before 1.5.1-lm.10).
+    int maxCallers = 1;
 };
+
+// The highest srt.max_callers.
+constexpr int kMaxCallers = 64;
 
 struct BackupConfig
 {

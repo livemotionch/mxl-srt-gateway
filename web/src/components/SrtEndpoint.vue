@@ -76,6 +76,10 @@ const cls = (k) => ({ dirty: props.orig && props.ep[k] !== props.orig[k] });
       <label :for="`${idp}-sid`">Stream ID (sent)</label>
       <input :id="`${idp}-sid`" v-model.trim="ep.streamid" :class="cls('streamid')" />
     </div>
+    <div v-if="ep.mode === 'listener' && direction === 'egress'">
+      <label :for="`${idp}-callers`" title="Each caller gets the same stream; a caller that falls behind is dropped, the others go on">Callers at most</label>
+      <input :id="`${idp}-callers`" v-model.number="ep.max_callers" type="number" min="1" max="64" :class="cls('max_callers')" />
+    </div>
     <div v-if="ep.mode === 'listener'" style="grid-column: span 2">
       <label :for="`${idp}-acc`">Accepted stream IDs (empty: any{{ ep.exposure === "internet" ? "; required for internet" : "" }})</label>
       <input :id="`${idp}-acc`" v-model="ep.accepted_streamids" :class="cls('accepted_streamids')" placeholder="news-1, news-2" />

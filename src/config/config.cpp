@@ -149,6 +149,7 @@ SrtEndpointConfig srtFromJson(picojson::value const& value, SrtEndpointConfig fa
         srt.peerAllow = json::fieldStringList(value, "peer_allow");
     }
     srt.exposure = json::fieldString(value, "exposure", srt.exposure);
+    srt.maxCallers = json::fieldInt(value, "max_callers", srt.maxCallers);
     return srt;
 }
 
@@ -175,6 +176,7 @@ picojson::value srtToJson(SrtEndpointConfig const& srt, bool includeSecrets)
     obj["connect_timeout_ms"] = picojson::value(static_cast<double>(srt.connectTimeoutMs));
     obj["peer_allow"] = json::stringList(srt.peerAllow);
     obj["exposure"] = picojson::value(srt.exposure);
+    obj["max_callers"] = picojson::value(static_cast<double>(srt.maxCallers));
     return picojson::value(obj);
 }
 
@@ -513,6 +515,14 @@ void validateConfig(Config const& config)
             if (channel.srt.mode != "listener" && (channel.srt.remoteHost.empty() || channel.srt.remotePort <= 0))
             {
                 error += channel.id + " caller requires remote_host and remote_port; ";
+            }
+            if (channel.srt.maxCallers < 1 || channel.srt.maxCallers > kMaxCallers)
+            {
+                error += channel.id + " max_callers must be 1-" + std::to_string(kMaxCallers) + "; ";
+            }
+            else if (channel.srt.maxCallers > 1 && (channel.direction != "egress" || channel.srt.mode != "listener"))
+            {
+                error += channel.id + " max_callers above 1 needs an egress in listener mode; ";
             }
             if (channel.srt.exposure == "internet" && channel.srt.passphrase.empty())
             {

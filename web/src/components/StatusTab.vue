@@ -115,6 +115,11 @@ const dir = (id) => live.channels.find((c) => c.id === id)?.direction || "";
               <strong>{{ c.label || c.id }}</strong> <span class="muted small">{{ dir(c.id) }}</span>
               <div v-for="a in c.alarms || []" :key="a" class="desc" style="color: var(--warn)">{{ a }}</div>
               <div v-if="c.error" class="desc" style="color: var(--bad)">{{ c.error }}</div>
+              <div v-if="(c.srt?.max_callers ?? 1) > 1" class="desc">
+                {{ c.srt.callers_connected }} / {{ c.srt.max_callers }} callers
+                <span v-for="k in c.srt.callers || []" :key="k.peer" class="muted small" :title="`RTT ${num(k.rtt_ms, 1)} ms · lost ${k.loss} · retr. ${k.retrans} · queue ${num(k.queue_ms)} ms`">
+                  · {{ k.peer }} {{ fmtBitrate(k.bitrate_bps) }}</span>
+              </div>
             </td>
             <td class="nowrap">
               <Pill :text="STATE_TEXT[c.state] || c.state" :kind="stateKind(c.state)" />

@@ -12,6 +12,7 @@
 #include "ops/metrics.hpp"
 #include "ops/widgets.hpp"
 #include "srt/access.hpp"
+#include "srt/caller_queue.hpp"
 #include "srt/url.hpp"
 #include "util/jsonutil.hpp"
 #include "util/net.hpp"
@@ -1743,6 +1744,87 @@ TEST_CASE("metrics: the GPU copy of an ingest's video flow")
     CHECK(text.find("mxl_srt_gateway_gpu_flow_slots{channel=\"cam1\"} 16\n") != std::string::npos);
     CHECK(text.find("mxl_srt_gateway_gpu_flow_ms{channel=\"cam1\",step=\"convert\"} 0.05\n") != std::string::npos);
     CHECK(text.find("gpu_flow_active{channel=\"out1\"}") == std::string::npos);
+}
+
+TEST_CASE("caller queue: a caller that falls behind is dropped, the queue never waits")
+{
+    CHECK(callerBehindMs(120) == 1000);
+    CHECK(callerBehindMs(800) == 1600);
+    CallerQueue queue(1000, 4 * 1316);
+    std::vector<std::uint8_t> const chunk(1316, 0x47);
+    CHECK(queue.push(chunk.data(), chunk.size(), 0));
+    CHECK(queue.push(chunk.data(), chunk.size(), 500));
+    CHECK(queue.bytes() == 2 * 1316);
+    CHECK(queue.ageMs(700) == 700);
+    std::vector<std::uint8_t> out;
+    CHECK(queue.pop(out));
+    CHECK(out.size() == 1316);
+    // The head is now the chunk of 500 ms: 1500 ms is still within the limit, 1501 is not.
+    CHECK(queue.push(chunk.data(), chunk.size(), 1500));
+    CHECK_FALSE(queue.push(chunk.data(), chunk.size(), 1501));
+    // The byte cap.
+    CallerQueue small(1000, 2 * 1316);
+    CHECK(small.push(chunk.data(), chunk.size(), 0));
+    CHECK(small.push(chunk.data(), chunk.size(), 0));
+    CHECK_FALSE(small.push(chunk.data(), chunk.size(), 0));
+    small.clear();
+    CHECK(small.empty());
+    CHECK(small.ageMs(5000) == 0);
+}
+
+TEST_CASE("srt.max_callers: 1-64, above 1 only for an egress listener, kept by a PUT without it")
+{
+    auto const egress = [](std::string const& srt) {
+        return std::string("[{\"id\":\"out\",\"direction\":\"egress\",\"srt\":") + srt + "}]";
+    };
+    auto const many = loadFromSources({}, egress("{\"mode\":\"listener\",\"local_port\":9001,\"max_callers\":8}"), {});
+    CHECK(many.config.channels.at(0).srt.maxCallers == 8);
+    CHECK(loadFromSources({}, egress("{\"mode\":\"listener\",\"local_port\":9001}"), {}).config.channels.at(0).srt.maxCallers == 1);
+    CHECK_THROWS_AS(loadFromSources({}, egress("{\"mode\":\"listener\",\"local_port\":9001,\"max_callers\":0}"), {}), ConfigError);
+    CHECK_THROWS_AS(loadFromSources({}, egress("{\"mode\":\"listener\",\"local_port\":9001,\"max_callers\":65}"), {}), ConfigError);
+    CHECK_THROWS_AS(loadFromSources({}, egress("{\"mode\":\"caller\",\"remote_host\":\"a\",\"remote_port\":1,\"max_callers\":2}"), {}), ConfigError);
+    CHECK_THROWS_AS(loadFromSources({}, "[{\"id\":\"in\",\"direction\":\"ingest\",\"srt\":{\"mode\":\"listener\",\"local_port\":9002,\"max_callers\":2}}]", {}),
+        ConfigError);
+    // The export carries it; a PUT without it keeps it (the stack always sends it).
+    auto const json = channelToJson(many.config.channels.at(0), false);
+    CHECK(json.find("\"max_callers\":8") != std::string::npos);
+    auto const kept = channelFromJson("{\"srt\":{\"latency_ms\":300}}", &many.config.channels.at(0));
+    CHECK(kept.srt.maxCallers == 8);
+    CHECK(channelFromJson("{\"srt\":{\"max_callers\":1}}", &many.config.channels.at(0)).srt.maxCallers == 1);
+}
+
+TEST_CASE("metrics: an egress listener's callers")
+{
+    ProcessMetrics metrics;
+    ChannelMetrics item;
+    item.id = "out";
+    item.hasCallers = true;
+    item.maxCallers = 4;
+    SrtCallerStatus a;
+    a.peer = "10.0.0.1:5000";
+    a.rttMs = 12.5;
+    a.pktLoss = 3;
+    a.bitrateBps = 8000000;
+    SrtCallerStatus b;
+    b.peer = "10.0.0.2:5001";
+    item.callers = {a, b};
+    item.callerCounters.accepted = 5;
+    item.callerCounters.rejectedFull = 1;
+    item.callerCounters.droppedBehind = 2;
+    item.callerCounters.droppedLost = 1;
+    metrics.channels.push_back(item);
+    ChannelMetrics ingest;
+    ingest.id = "cam1";
+    metrics.channels.push_back(ingest);
+    auto const text = renderMetrics(metrics);
+    CHECK(text.find("mxl_srt_gateway_srt_callers{channel=\"out\"} 2\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_srt_max_callers{channel=\"out\"} 4\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_srt_callers_rejected_full_total{channel=\"out\"} 1\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_srt_callers_dropped_total{channel=\"out\",reason=\"behind\"} 2\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_srt_caller_rtt_ms{channel=\"out\",caller=\"10.0.0.1:5000\"} 12.5\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_srt_caller_pkt_loss_total{channel=\"out\",caller=\"10.0.0.1:5000\"} 3\n") != std::string::npos);
+    CHECK(text.find("mxl_srt_gateway_srt_caller_bitrate_bps{channel=\"out\",caller=\"10.0.0.2:5001\"} 0\n") != std::string::npos);
+    CHECK(text.find("srt_callers{channel=\"cam1\"}") == std::string::npos);
 }
 
 namespace

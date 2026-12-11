@@ -5,6 +5,7 @@
 #include "media/format.hpp"
 #include "mxl/domain.hpp"
 #include "ops/metrics.hpp"
+#include "srt/fanout.hpp"
 #include "srt/socket.hpp"
 
 #include <atomic>
@@ -119,6 +120,12 @@ struct PipelineStatus
     // Ingest: the video flow's GPU copy (GPU_FLOWS).
     bool hasGpuFlow = false;
     GpuFlowStatus gpuFlow;
+    // Egress listener: its callers (srt.max_callers; with 1 the one peer, when connected), the
+    // limit, and the callers accepted, turned away while full, and dropped (SrtFanout).
+    bool hasCallers = false;
+    int maxCallers = 1;
+    std::vector<SrtCallerStatus> callers;
+    FanoutCounters callerCounters;
 };
 
 struct FlowRoute
@@ -214,6 +221,10 @@ private:
     // rtmp.url set: the coded receivers' flows muxed into FLV and published to the RTMP server
     // (src/media/rtmp_egress.cpp). Uses no SRT link.
     void runRtmp();
+    // The main link's part of the status: the link's own, or the callers' with a fan-out.
+    void srtStatus(PipelineStatus& status, SrtLink const& primary) const;
+    // A peer or caller is connected to the main link.
+    [[nodiscard]] bool mainConnected(SrtLink const& primary) const;
 
     ChannelConfig config_;
     std::string encoderPref_;
@@ -227,6 +238,8 @@ private:
     std::thread thread_;
     class SrtLink* livePrimary_ = nullptr;
     class SrtLink* liveCopy_ = nullptr;
+    // Listener with srt.max_callers > 1: every caller's queue (the main link then only listens).
+    class SrtFanout* liveFanout_ = nullptr;
     friend int writeEgress(void* opaque, std::uint8_t* buf, int size);
     friend int writeEgress(void* opaque, std::uint8_t const* buf, int size);
 };

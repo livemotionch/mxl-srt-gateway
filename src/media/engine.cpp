@@ -2058,6 +2058,39 @@ PipelineStatus EgressPipeline::status() const
     return status_;
 }
 
+bool EgressPipeline::mainConnected(SrtLink const& primary) const
+{
+    return liveFanout_ != nullptr ? liveFanout_->count() > 0 : primary.connected();
+}
+
+void EgressPipeline::srtStatus(PipelineStatus& status, SrtLink const& primary) const
+{
+    status.connectFailure = primary.failures();
+    status.hasCallers = config_.srt.mode == "listener";
+    status.maxCallers = config_.srt.maxCallers;
+    if (liveFanout_ != nullptr)
+    {
+        status.srt = liveFanout_->stats();
+        status.callers = liveFanout_->callers();
+        status.callerCounters = liveFanout_->counters();
+    }
+    else
+    {
+        status.srt = primary.stats();
+        if (status.hasCallers && status.srt.connected && !status.srt.peer.empty())
+        {
+            // The one peer, as a caller.
+            SrtCallerStatus one;
+            one.peer = status.srt.peer;
+            one.streamId = status.srt.streamId;
+            one.connectedAt = status.srt.connectedAt;
+            primary.senderStats(&one);
+            status.callers.push_back(one);
+        }
+    }
+    status.peer = status.srt.peer;
+}
+
 #if LIBAVFORMAT_VERSION_MAJOR >= 61
 int writeEgress(void* opaque, std::uint8_t const* buf, int size)
 #else
@@ -2065,7 +2098,11 @@ int writeEgress(void* opaque, std::uint8_t* buf, int size)
 #endif
 {
     auto* self = static_cast<EgressPipeline*>(opaque);
-    if (self->livePrimary_ != nullptr && self->livePrimary_->connected())
+    if (self->liveFanout_ != nullptr)
+    {
+        self->liveFanout_->send(buf, size);
+    }
+    else if (self->livePrimary_ != nullptr && self->livePrimary_->connected())
     {
         self->livePrimary_->send(buf, size);
     }
@@ -2093,12 +2130,25 @@ void EgressPipeline::run()
     }
     livePrimary_ = &primary;
     liveCopy_ = &duplicate;
+    // A listener for several callers (srt.max_callers > 1): one queue and sender per caller.
+    std::unique_ptr<SrtFanout> fanout;
+    if (config_.srt.mode == "listener" && config_.srt.maxCallers > 1)
+    {
+        fanout = std::make_unique<SrtFanout>(primary, config_.srt.maxCallers);
+        liveFanout_ = fanout.get();
+        log::info("srt_fanout", {{"channel", config_.id}, {"max_callers", std::to_string(config_.srt.maxCallers)},
+                                    {"behind_ms", std::to_string(callerBehindMs(config_.srt.latencyMs))}});
+    }
     AttemptLimiter limiter;
     std::thread connector([&] {
         int backoff = 1000;
         while (!stop_.load() && !srtInterrupted())
         {
-            if (!primary.connected())
+            if (fanout)
+            {
+                fanout->service(stop_, limiter, 200);
+            }
+            else if (!primary.connected())
             {
                 if (!primary.establish(stop_, limiter))
                 {
@@ -2120,6 +2170,10 @@ void EgressPipeline::run()
                 duplicate.establish(stop_, limiter);
             }
         }
+        if (fanout)
+        {
+            fanout->closeAll();
+        }
         primary.closeAll();
         duplicate.closeAll();
     });
@@ -2129,6 +2183,7 @@ void EgressPipeline::run()
         runCoded(primary, duplicate);
         stop_.store(true);
         connector.join();
+        liveFanout_ = nullptr;
         return;
     }
 
@@ -2333,6 +2388,7 @@ void EgressPipeline::run()
         status_ = failed;
         stop_.store(true);
         connector.join();
+        liveFanout_ = nullptr;
         closeMux();
         return;
     }
@@ -2726,7 +2782,12 @@ void EgressPipeline::run()
                     encoded->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
                 }
             }
-            if (needKeyframe && primary.connected())
+            if (liveFanout_ != nullptr && liveFanout_->takeJoined())
+            {
+                // A new caller starts with a keyframe (the others get one more).
+                needKeyframe = true;
+            }
+            if (needKeyframe && mainConnected(primary))
             {
                 encoded->pict_type = AV_PICTURE_TYPE_I;
                 encoded->flags |= AV_FRAME_FLAG_KEY;
@@ -2757,7 +2818,7 @@ void EgressPipeline::run()
                     {
                         avio_flush(mux->pb);
                     }
-                    if (!primary.connected())
+                    if (!mainConnected(primary))
                     {
                         needKeyframe = true;
                     }
@@ -2863,9 +2924,7 @@ void EgressPipeline::run()
         PipelineStatus status;
         status.state = state;
         status.codecDelayMs = codecDelayMs;
-        status.srt = primary.stats();
-        status.peer = status.srt.peer;
-        status.connectFailure = primary.failures();
+        srtStatus(status, primary);
         status.sourceFormat = source.label();
         status.targetFormat = config_.target.label();
         status.encoder = status_.encoder;
@@ -2902,5 +2961,6 @@ void EgressPipeline::run()
     }
     closeMux();
     connector.join();
+    liveFanout_ = nullptr;
 }
 } // namespace srtgw

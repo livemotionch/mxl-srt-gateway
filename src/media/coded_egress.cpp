@@ -463,9 +463,7 @@ void EgressPipeline::runCoded(SrtLink& primary, SrtLink& duplicate)
         PipelineStatus status;
         status.state = anyUp ? "running" : "waiting";
         status.encoder = "coded";
-        status.srt = primary.stats();
-        status.peer = status.srt.peer;
-        status.connectFailure = primary.failures();
+        srtStatus(status, primary);
         status.targetFormat = config_.target.label();
         status.frames = videoFrames;
         status.failover = config_.backup.enabled && duplicate.connected();
