@@ -63,6 +63,16 @@ void SrtFanout::service(std::atomic<bool> const& stop, AttemptLimiter& limiter, 
     // Live mode, blocking sends with a short timeout: the sender checks for a close between tries.
     int const sendTimeout = 200;
     srt_setsockopt(fd, 0, SRTO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
+    if (listener_.config().maxBandwidth <= 0)
+    {
+        // Each caller at most the stream's rate plus `overhead` % (SRT's own estimate of the input
+        // rate). SRT's default is no limit: a caller on a link that cannot take the stream drew
+        // retransmissions at ten times the stream's rate, from the uplink every caller shares.
+        std::int64_t const relative = 0;
+        int const overhead = listener_.config().overhead > 0 ? listener_.config().overhead : 25;
+        srt_setsockopt(fd, 0, SRTO_MAXBW, &relative, sizeof(relative));
+        srt_setsockopt(fd, 0, SRTO_OHEADBW, &overhead, sizeof(overhead));
+    }
     auto caller = std::make_shared<Caller>(behindMs_, kMaxQueueBytes);
     caller->fd = fd;
     caller->peer = peer;

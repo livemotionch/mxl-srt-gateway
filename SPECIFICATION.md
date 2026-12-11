@@ -457,7 +457,10 @@ corporate firewall. Therefore:
   dropped (`srt_caller_dropped`, `behind`), one whose link breaks or that hangs up
   as `lost`; the others are not touched. While `max_callers` are connected a
   further caller that passes the access checks (§5.7) is turned away
-  (`srt_rejected`, `max_callers`). The fan-out sits where the TS leaves the mux,
+  (`srt_rejected`, `max_callers`). Each caller is capped at the stream's rate plus
+  `overhead` % (`SRTO_MAXBW` 0 with `SRTO_OHEADBW`; 1.5.1-lm.11) unless
+  `max_bandwidth` is set: SRT's default leaves retransmissions to a caller on a
+  bad link unlimited. The fan-out sits where the TS leaves the mux,
   so every egress source has it. Above 1 only for an egress listener. With 1: one
   peer, a second is turned away as `second_peer`. Status `srt.callers` and
   per-caller metrics (§9).

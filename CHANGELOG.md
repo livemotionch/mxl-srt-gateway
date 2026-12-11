@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.1-lm.11
+
+### Fixes
+
+- **A caller of an egress listener with several callers (`srt.max_callers` > 1) draws at most the stream's rate plus `overhead` % (25 by default).** Each accepted caller gets `SRTO_MAXBW` 0 (relative to SRT's estimate of the input rate) with `SRTO_OHEADBW` `overhead`, unless `max_bandwidth` is set. SRT's default is no limit: on Livemotion's dev VM a caller on a link policed to 6 Mbit/s drew 149 Mbit/s of retransmissions from a 17 Mbit/s output, from the uplink every caller shares; with the cap about 25 Mbit/s. The other callers were not affected either way (no loss, every frame). One caller per listener (`max_callers` 1) is unchanged.
+
 ## 1.5.1-lm.10
 
 ### Features

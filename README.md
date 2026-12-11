@@ -465,7 +465,10 @@ it connects.
   The channel's `srt` figures are the callers' together (highest RTT, summed bitrate).
 - Metrics `mxl_srt_gateway_srt_callers`, `…_srt_caller_*{caller="<ip>:<port>"}`
   (SPECIFICATION §9).
-- Every caller costs one copy of the stream's bandwidth on the uplink.
+- Every caller costs one copy of the stream's bandwidth on the uplink. Each
+  caller draws at most the stream's rate plus `overhead` % (25 by default) for
+  retransmissions (1.5.1-lm.11; `max_bandwidth`, when set, instead), so a caller
+  on a link that cannot take the stream does not flood the uplink.
 
 ## Caller failures and the peer URL
 
