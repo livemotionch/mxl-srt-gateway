@@ -101,21 +101,34 @@ struct EgressSettings
     int readOffsetGrains = 2;
 };
 
-// RTMP egress (Livemotion): the coded egress muxed into FLV and published to an RTMP or RTMPS
-// server instead of sent over SRT (SPECIFICATION.md §6.6). Empty url: an SRT egress.
+// RTMP (Livemotion), both directions (SPECIFICATION.md §6.6, §6.7): set, the channel speaks RTMP
+// instead of SRT (srt and backup unused).
+// - caller: egress publishes its coded egress (FLV) to url/stream_key; ingest plays url/stream_key.
+// - listener: the gateway listens on local_port (TCP, in SRT_PORT_RANGE) at
+//   rtmp://<host>:<local_port>/live; the peer gives the stream key as the stream name: an ingest
+//   takes one publisher (e.g. OBS), an egress serves one player. Another stream name is refused
+//   (FFmpeg patched, docker/ffmpeg-rtmp-listen-key.patch).
 struct RtmpConfig
 {
-    // rtmp://host[:port]/app[/instance] or rtmps://…; the stream key goes after it.
+    std::string mode = "caller";
+    // caller: rtmp://host[:port]/app[/instance] or rtmps://…; the stream key goes after it.
     std::string url;
     // Secret like the SRT passphrase: never logged, returned only with secrets.
     std::string streamKey;
-    [[nodiscard]] bool enabled() const { return !url.empty(); }
+    // listener: the TCP port.
+    int localPort = 0;
+    [[nodiscard]] bool listener() const { return mode == "listener"; }
+    [[nodiscard]] bool enabled() const { return listener() || !url.empty(); }
 };
 
-// The URL the muxer publishes to: url/stream_key.
+// The URL FFmpeg opens: url/stream_key (caller), rtmp://0.0.0.0:<port>/live/<stream_key> (listener).
 std::string rtmpPublishUrl(RtmpConfig const& rtmp);
-// The server for status and logs: the url without user info (never the stream key).
+// The server for status and logs: the url without user info, or the listener's
+// rtmp://0.0.0.0:<port>/live (never the stream key).
 std::string rtmpServerLabel(RtmpConfig const& rtmp);
+// What the far end of a listener opens, without the stream key: rtmp://<host>:<port>/live
+// (empty for a caller).
+std::string rtmpPeerUrl(RtmpConfig const& rtmp, std::string const& host);
 
 struct ChannelConfig
 {
@@ -124,7 +137,7 @@ struct ChannelConfig
     std::string direction = "ingest";
     bool enabled = true;
     SrtEndpointConfig srt;
-    // Egress only: set, the channel publishes over RTMP instead of SRT (srt and backup unused).
+    // Set: the channel speaks RTMP instead of SRT (srt and backup unused).
     RtmpConfig rtmp;
     BackupConfig backup;
     ProgramSelect program;

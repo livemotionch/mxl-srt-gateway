@@ -799,8 +799,25 @@ SRT (from 1.5.1-lm.9):
   AAC track: the first AAC stream of `streams`; other streams stay out (`in_mux` false).
 - The publish URL is `url/stream_key` (or `url` alone when it holds the key). The key is never
   logged; the channel JSON says `stream_key_set`, `?secrets=1` returns it.
-- Status `rtmp`: `server`, `connected`, `connects`, `failures`, `last_error`, `bytes`,
+- Status `rtmp`: `mode`, `server`, `connected`, `connects`, `failures`, `last_error`, `bytes`,
   `bitrate_bps`, `video`, `audio`. `srt` and `backup` are unused.
+
+### Listeners and RTMP ingest (1.5.1-lm.12)
+
+`rtmp.mode` is `caller` (the default, above) or `listener`. A listener waits on `local_port`
+(TCP, inside `SRT_PORT_RANGE`) and needs a `stream_key`, which the peer gives as stream name;
+another name is refused (the image's FFmpeg is patched for that):
+
+```json
+{ "id": "obs", "direction": "ingest",
+  "rtmp": { "mode": "listener", "local_port": 9010, "stream_key": "a-long-random-key" } }
+```
+
+- An ingest listener takes one publisher: in OBS, server `rtmp://<host>:9010/live`, stream key
+  the key. An ingest caller (`url`, `stream_key`) plays a server's stream. Either is decoded like
+  an SRT ingest.
+- An egress listener serves one player at a time at `rtmp://<host>:<port>/live/<stream_key>`.
+- `peer_url` is the listener's `rtmp://<host>:<port>/live` (without the key).
 
 ## Layout
 

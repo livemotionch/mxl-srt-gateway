@@ -462,13 +462,20 @@ TEST_CASE("an RTMP egress: url and stream key, no SRT endpoint, the key kept sec
     CHECK(channelFromJson("{\"rtmp\":{\"stream_key\":\"\"}}", &channel).rtmp.streamKey.empty());
     CHECK_FALSE(channelFromJson("{\"rtmp\":null}", &channel).rtmp.enabled());
     // A trailing slash, and no key at all.
-    CHECK(rtmpPublishUrl(RtmpConfig{"rtmps://live.example.net:443/app/", "k"}) == "rtmps://live.example.net:443/app/k");
-    CHECK(rtmpPublishUrl(RtmpConfig{"rtmp://h/app/key", ""}) == "rtmp://h/app/key");
-    CHECK(rtmpServerLabel(RtmpConfig{"rtmp://user:pw@h:1935/app", "k"}) == "rtmp://h:1935/app");
-    CHECK(rtmpServerLabel(RtmpConfig{"rtmp://h/app", "k"}) == "rtmp://h/app");
+    auto caller = [](std::string url, std::string key) {
+        RtmpConfig r;
+        r.url = std::move(url);
+        r.streamKey = std::move(key);
+        return r;
+    };
+    CHECK(rtmpPublishUrl(caller("rtmps://live.example.net:443/app/", "k")) == "rtmps://live.example.net:443/app/k");
+    CHECK(rtmpPublishUrl(caller("rtmp://h/app/key", "")) == "rtmp://h/app/key");
+    CHECK(rtmpServerLabel(caller("rtmp://user:pw@h:1935/app", "k")) == "rtmp://h:1935/app");
+    CHECK(rtmpServerLabel(caller("rtmp://h/app", "k")) == "rtmp://h/app");
+    CHECK(rtmpPeerUrl(caller("rtmp://h/app", "k"), "10.0.0.5").empty());
 }
 
-TEST_CASE("an RTMP egress needs an rtmp(s) url, coded streams, no backup, and is never an ingest")
+TEST_CASE("an RTMP egress needs an rtmp(s) url, coded streams and no backup; an RTMP ingest plays a url")
 {
     auto load = [](std::string const& doc) { return loadFromSources({}, "[" + channelToJson(channelFromJson(doc, nullptr), true) + "]", {}); };
     std::string const coded = ",\"egress\":{\"source\":\"coded\",\"streams\":[{\"receiver\":\"video\"}]}";
@@ -477,7 +484,36 @@ TEST_CASE("an RTMP egress needs an rtmp(s) url, coded streams, no backup, and is
     CHECK_THROWS_AS(load("{\"id\":\"o\",\"direction\":\"egress\",\"rtmp\":{\"url\":\"rtmp://h/app\",\"stream_key\":\"a b\"}" + coded + "}"), ConfigError);
     CHECK_THROWS_AS(load("{\"id\":\"o\",\"direction\":\"egress\",\"rtmp\":{\"url\":\"rtmp://h/app\"}}"), ConfigError);
     CHECK_THROWS_AS(load("{\"id\":\"o\",\"direction\":\"egress\",\"rtmp\":{\"url\":\"rtmp://h/app\"},\"backup\":{\"enabled\":true}" + coded + "}"), ConfigError);
-    CHECK_THROWS_AS(load("{\"id\":\"o\",\"direction\":\"ingest\",\"rtmp\":{\"url\":\"rtmp://h/app\"}}"), ConfigError);
+    CHECK_NOTHROW(load("{\"id\":\"i\",\"direction\":\"ingest\",\"rtmp\":{\"url\":\"rtmp://h/app\",\"stream_key\":\"k\"}}"));
+    CHECK_THROWS_AS(load("{\"id\":\"i\",\"direction\":\"ingest\",\"rtmp\":{\"url\":\"srt://h:9000\"}}"), ConfigError);
+    CHECK_THROWS_AS(load("{\"id\":\"i\",\"direction\":\"ingest\",\"rtmp\":{\"url\":\"rtmp://h/app\"},\"backup\":{\"enabled\":true}}"), ConfigError);
+}
+
+TEST_CASE("an RTMP listener: a port in the range, used once, and a stream key; the URL without the key")
+{
+    auto load = [](std::string const& doc) { return loadFromSources({}, "[" + doc + "]", {}); };
+    std::string const coded = ",\"egress\":{\"source\":\"coded\",\"streams\":[{\"receiver\":\"video\"}]}";
+    std::string const in = "{\"id\":\"obs\",\"direction\":\"ingest\",\"rtmp\":{\"mode\":\"listener\",\"local_port\":9010,\"stream_key\":\"s3cret\"}}";
+    auto const loaded = load(in);
+    REQUIRE(loaded.config.channels.size() == 1);
+    auto const& rtmp = loaded.config.channels[0].rtmp;
+    CHECK(rtmp.enabled());
+    CHECK(rtmp.listener());
+    CHECK(rtmpPublishUrl(rtmp) == "rtmp://0.0.0.0:9010/live/s3cret");
+    CHECK(rtmpServerLabel(rtmp) == "rtmp://0.0.0.0:9010/live");
+    CHECK(rtmpPeerUrl(rtmp, "10.0.0.5") == "rtmp://10.0.0.5:9010/live");
+    auto const masked = channelToJson(loaded.config.channels[0], false);
+    CHECK(masked.find("s3cret") == std::string::npos);
+    CHECK(masked.find("\"local_port\":9010") != std::string::npos);
+    // An egress listener serves a player.
+    CHECK_NOTHROW(load("{\"id\":\"o\",\"direction\":\"egress\",\"rtmp\":{\"mode\":\"listener\",\"local_port\":9011,\"stream_key\":\"k\"}" + coded + "}"));
+    // No key, a key with a slash, a port outside the range, a port twice (also with an SRT listener).
+    CHECK_THROWS_AS(load("{\"id\":\"obs\",\"direction\":\"ingest\",\"rtmp\":{\"mode\":\"listener\",\"local_port\":9010}}"), ConfigError);
+    CHECK_THROWS_AS(load("{\"id\":\"obs\",\"direction\":\"ingest\",\"rtmp\":{\"mode\":\"listener\",\"local_port\":9010,\"stream_key\":\"a/b\"}}"), ConfigError);
+    CHECK_THROWS_AS(load("{\"id\":\"obs\",\"direction\":\"ingest\",\"rtmp\":{\"mode\":\"listener\",\"local_port\":80,\"stream_key\":\"k\"}}"), ConfigError);
+    CHECK_THROWS_AS(load(in + "," + "{\"id\":\"b\",\"direction\":\"ingest\",\"rtmp\":{\"mode\":\"listener\",\"local_port\":9010,\"stream_key\":\"k\"}}"), ConfigError);
+    CHECK_THROWS_AS(load(in + "," + channelToJson(defaultIngest("srt", 9010), true)), ConfigError);
+    CHECK_THROWS_AS(load("{\"id\":\"obs\",\"direction\":\"ingest\",\"rtmp\":{\"mode\":\"push\",\"url\":\"rtmp://h/a\"}}"), ConfigError);
 }
 
 TEST_CASE("listener ports must sit inside the configured range")

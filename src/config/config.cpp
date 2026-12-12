@@ -183,7 +183,9 @@ picojson::value srtToJson(SrtEndpointConfig const& srt, bool includeSecrets)
 RtmpConfig rtmpFromJson(picojson::value const& value, RtmpConfig fallback)
 {
     RtmpConfig rtmp = fallback;
+    rtmp.mode = json::fieldString(value, "mode", rtmp.mode);
     rtmp.url = json::fieldString(value, "url", rtmp.url);
+    rtmp.localPort = json::fieldInt(value, "local_port", rtmp.localPort);
     // As the SRT passphrase: null or missing keeps it, "" clears it.
     if (auto const key = json::field(value, "stream_key"))
     {
@@ -195,7 +197,9 @@ RtmpConfig rtmpFromJson(picojson::value const& value, RtmpConfig fallback)
 picojson::value rtmpToJson(RtmpConfig const& rtmp, bool includeSecrets)
 {
     picojson::object obj;
+    obj["mode"] = picojson::value(rtmp.mode);
     obj["url"] = picojson::value(rtmp.url);
+    obj["local_port"] = picojson::value(static_cast<double>(rtmp.localPort));
     obj["stream_key_set"] = picojson::value(!rtmp.streamKey.empty());
     if (includeSecrets)
     {
@@ -468,21 +472,42 @@ void validateConfig(Config const& config)
         }
         if (channel.rtmp.enabled())
         {
-            // RTMP egress: the SRT endpoint is not used (SPECIFICATION.md §6.6).
-            std::string const& url = channel.rtmp.url;
-            if (channel.direction != "egress")
+            // RTMP: the SRT endpoint is not used (SPECIFICATION.md §6.6, §6.7).
+            auto const& rtmp = channel.rtmp;
+            std::string const& url = rtmp.url;
+            if (!oneOf(rtmp.mode, {"caller", "listener"}))
             {
-                error += channel.id + " rtmp is for egress channels only; ";
+                error += channel.id + " rtmp mode must be caller or listener; ";
             }
-            if (url.rfind("rtmp://", 0) != 0 && url.rfind("rtmps://", 0) != 0)
+            if (rtmp.listener())
+            {
+                if (rtmp.localPort < config.srtPortMin || rtmp.localPort > config.srtPortMax)
+                {
+                    error += channel.id + " rtmp listener port is outside SRT_PORT_RANGE; ";
+                }
+                else if (!ports.emplace(rtmp.localPort, channel.id).second)
+                {
+                    error += "listener port " + std::to_string(rtmp.localPort) + " is used twice; ";
+                }
+                // The key is the stream name the peer must give: a listener without one takes anyone.
+                if (rtmp.streamKey.empty())
+                {
+                    error += channel.id + " rtmp listener requires a stream_key; ";
+                }
+                if (rtmp.streamKey.size() > 100 || rtmp.streamKey.find_first_of("/?#") != std::string::npos)
+                {
+                    error += channel.id + " rtmp stream_key: at most 100 characters, no / ? #; ";
+                }
+            }
+            else if (url.rfind("rtmp://", 0) != 0 && url.rfind("rtmps://", 0) != 0)
             {
                 error += channel.id + " rtmp url must start with rtmp:// or rtmps://; ";
             }
-            if (url.find_first_of(" \t\r\n") != std::string::npos || channel.rtmp.streamKey.find_first_of(" \t\r\n") != std::string::npos)
+            if (url.find_first_of(" \t\r\n") != std::string::npos || rtmp.streamKey.find_first_of(" \t\r\n") != std::string::npos)
             {
                 error += channel.id + " rtmp url and stream_key must not contain spaces; ";
             }
-            if (channel.egress.source != "coded")
+            if (channel.direction == "egress" && channel.egress.source != "coded")
             {
                 error += channel.id + " rtmp needs egress.source coded; ";
             }
@@ -1247,6 +1272,10 @@ std::string channelAudioDocument(ChannelConfig const& channel)
 
 std::string rtmpPublishUrl(RtmpConfig const& rtmp)
 {
+    if (rtmp.listener())
+    {
+        return "rtmp://0.0.0.0:" + std::to_string(rtmp.localPort) + "/live/" + rtmp.streamKey;
+    }
     if (rtmp.streamKey.empty())
     {
         return rtmp.url;
@@ -1254,8 +1283,22 @@ std::string rtmpPublishUrl(RtmpConfig const& rtmp)
     return rtmp.url + (!rtmp.url.empty() && rtmp.url.back() == '/' ? "" : "/") + rtmp.streamKey;
 }
 
+std::string rtmpPeerUrl(RtmpConfig const& rtmp, std::string const& host)
+{
+    if (!rtmp.listener() || rtmp.localPort <= 0)
+    {
+        return {};
+    }
+    std::string const h = host.empty() ? std::string("0.0.0.0") : host.find(':') != std::string::npos ? "[" + host + "]" : host;
+    return "rtmp://" + h + ":" + std::to_string(rtmp.localPort) + "/live";
+}
+
 std::string rtmpServerLabel(RtmpConfig const& rtmp)
 {
+    if (rtmp.listener())
+    {
+        return "rtmp://0.0.0.0:" + std::to_string(rtmp.localPort) + "/live";
+    }
     // rtmp://user:pass@host/app -> rtmp://host/app
     auto const scheme = rtmp.url.find("://");
     if (scheme == std::string::npos)

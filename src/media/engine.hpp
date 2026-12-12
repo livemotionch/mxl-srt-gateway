@@ -162,6 +162,8 @@ private:
     void runIo();
     void runClock();
     void runLink(bool backup);
+    // rtmp set (Livemotion): the RTMP connection instead of the SRT links (one, no backup).
+    void runRtmpLink();
     void publish(PipelineStatus const& status);
     friend int readActive(void* opaque, std::uint8_t* buf, int bufSize);
 

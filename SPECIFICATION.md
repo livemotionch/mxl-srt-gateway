@@ -475,6 +475,19 @@ corporate firewall. Therefore:
   record), timestamps from 0 ms; AAC frames go without their ADTS header, the
   AudioSpecificConfig from it. Connect and each write time out (10 s, 5 s); a failure is
   retried after 1 s, doubling to 10 s. Stream key: a secret (§7).
+- `rtmp.mode` `listener` (1.5.1-lm.12): the channel listens on `rtmp.local_port` (TCP, inside
+  `SRT_PORT_RANGE`, unique among listeners) at `/live/<stream_key>` and serves one player at a
+  time, from its next IDR. The stream key is required; a player with another stream name is
+  refused (patched FFmpeg). No RTMPS listener.
+
+### 6.7 RTMP input (Livemotion, 1.5.1-lm.12)
+
+- An ingest channel with `rtmp` reads FLV over RTMP instead of MPEG-TS over SRT; the demuxer
+  probes it and decoding, frame sync and flows are as for SRT (§5). `caller` plays
+  `url/stream_key` (reconnect after 1 s doubling to 10 s); `listener` takes one publisher at
+  `rtmp://<host>:<local_port>/live/<stream_key>` (stream key required, other stream names
+  refused). A new connection restarts the demuxer; 5 s without data ends a connection. A
+  listener waits 30 s for a peer and listens again. No backup link.
 
 ---
 

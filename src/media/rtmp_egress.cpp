@@ -9,6 +9,11 @@
 // configuration record), with timestamps from 0. A failed connect or a lost connection is retried
 // (1 s, doubling to 10 s); every connection starts from a sync point and 0 again. The stream key is
 // never logged or shown: status and logs name the server (rtmpServerLabel) only.
+//
+// rtmp.mode listener (§6.7): a thread listens on rtmp.local_port for a player that plays the stream
+// key (FFmpeg's RTMP server, patched to refuse other stream names) and hands its connection over;
+// the stream then starts at the next sync point. One player at a time: while one plays, the port
+// does not listen; when it leaves, the thread listens again.
 
 #include "coded/flv.hpp"
 #include "media/coded_inputs.hpp"
@@ -16,6 +21,7 @@
 #include "media/engine.hpp"
 #include "util/logging.hpp"
 
+#include <mutex>
 #include <thread>
 
 extern "C"
@@ -45,6 +51,8 @@ constexpr std::int64_t kConnectTimeoutMs = 10000;
 constexpr std::int64_t kWriteTimeoutMs = 5000;
 // Closing (FCUnpublish, deleteStream) gets this long, also when the channel stops.
 constexpr std::int64_t kCloseTimeoutMs = 2000;
+// A listener waits this long (s) for a player, then listens again; the handshake gets 10 s more.
+constexpr int kListenTimeoutS = 30;
 
 std::string isoNow()
 {
@@ -82,14 +90,18 @@ struct Interrupt
 {
     std::atomic<bool> const* stop = nullptr;
     std::atomic<std::int64_t> deadlineMs{0};
+    // The listener thread's (it waits for a player while the mux thread is not connected).
+    std::atomic<std::int64_t> acceptDeadlineMs{0};
     std::atomic<bool> closing{false};
 };
 
 int interrupted(void* opaque)
 {
     auto const* i = static_cast<Interrupt const*>(opaque);
+    std::int64_t const now = codedNowMs();
     std::int64_t const deadline = i->deadlineMs.load();
-    if (deadline != 0 && codedNowMs() > deadline)
+    std::int64_t const acceptDeadline = i->acceptDeadlineMs.load();
+    if ((deadline != 0 && now > deadline) || (acceptDeadline != 0 && now > acceptDeadline))
     {
         return 1;
     }
@@ -121,6 +133,63 @@ void EgressPipeline::runRtmp()
 
     Interrupt interrupt;
     interrupt.stop = &stop_;
+    bool const listener = config_.rtmp.listener();
+    // listener: the player the listener thread accepted (its connection), and what it refused.
+    struct PlayerSlot
+    {
+        std::mutex mu;
+        AVIOContext* pb = nullptr;
+        std::uint64_t refused = 0;
+        std::string lastError;
+        std::string lastErrorAt;
+    } player;
+    std::atomic<bool> muxConnected{false};
+    auto playerWaiting = [&] {
+        std::lock_guard const lock{player.mu};
+        return player.pb != nullptr;
+    };
+    std::thread listenThread;
+    if (listener)
+    {
+        listenThread = std::thread([&] {
+            AVIOInterruptCB cb{interrupted, &interrupt};
+            while (!stop_.load())
+            {
+                if (muxConnected.load() || playerWaiting())
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
+                }
+                AVDictionary* opts = nullptr;
+                av_dict_set(&opts, "listen", "1", 0);
+                av_dict_set(&opts, "timeout", std::to_string(kListenTimeoutS).c_str(), 0);
+                interrupt.acceptDeadlineMs.store(codedNowMs() + kListenTimeoutS * 1000 + kConnectTimeoutMs);
+                AVIOContext* pb = nullptr;
+                int const result = avio_open2(&pb, publishUrl.c_str(), AVIO_FLAG_WRITE, &cb, &opts);
+                av_dict_free(&opts);
+                interrupt.acceptDeadlineMs.store(0);
+                if (result >= 0)
+                {
+                    log::info("rtmp_player_connected", {{"channel", config_.id}, {"server", server}});
+                    std::lock_guard const lock{player.mu};
+                    player.pb = pb;
+                }
+                else if (result != AVERROR(ETIMEDOUT) && !stop_.load())
+                {
+                    // A player with another stream name (EACCES), or a broken handshake.
+                    std::string const error = ffError(result);
+                    log::warn("rtmp_player_refused", {{"channel", config_.id}, {"server", server}, {"error", error}});
+                    {
+                        std::lock_guard const lock{player.mu};
+                        ++player.refused;
+                        player.lastError = "player refused: " + error;
+                        player.lastErrorAt = isoNow();
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+            }
+        });
+    }
     AVFormatContext* mux = nullptr;
     int videoStream = -1;
     int audioStream = -1;
@@ -178,6 +247,7 @@ void EgressPipeline::runRtmp()
             log::info("rtmp_closed", {{"channel", config_.id}, {"server", server}});
         }
         connected = false;
+        muxConnected.store(false);
         videoStream = -1;
         audioStream = -1;
         std::fill(lastDts.begin(), lastDts.end(), INT64_MIN);
@@ -187,7 +257,8 @@ void EgressPipeline::runRtmp()
         ++rtmp.failures;
         rtmp.lastError = what + ": " + error;
         rtmp.lastErrorAt = isoNow();
-        nextAttempt = Clock::now() + std::chrono::milliseconds(backoffMs);
+        // A listener takes the next player at once.
+        nextAttempt = Clock::now() + std::chrono::milliseconds(listener ? 0 : backoffMs);
         backoffMs = std::min(10000, backoffMs * 2);
     };
 
@@ -234,11 +305,23 @@ void EgressPipeline::runRtmp()
         }
         mux->interrupt_callback = AVIOInterruptCB{interrupted, &interrupt};
         mux->flags |= AVFMT_FLAG_FLUSH_PACKETS;
-        AVDictionary* ioOpts = nullptr;
-        av_dict_set(&ioOpts, "rtmp_live", "live", 0);
         interrupt.deadlineMs.store(codedNowMs() + kConnectTimeoutMs);
-        int result = avio_open2(&mux->pb, publishUrl.c_str(), AVIO_FLAG_WRITE, &mux->interrupt_callback, &ioOpts);
-        av_dict_free(&ioOpts);
+        int result = 0;
+        if (listener)
+        {
+            // The player the listener thread accepted.
+            std::lock_guard const lock{player.mu};
+            mux->pb = player.pb;
+            player.pb = nullptr;
+            result = mux->pb != nullptr ? 0 : AVERROR(ENOTCONN);
+        }
+        else
+        {
+            AVDictionary* ioOpts = nullptr;
+            av_dict_set(&ioOpts, "rtmp_live", "live", 0);
+            result = avio_open2(&mux->pb, publishUrl.c_str(), AVIO_FLAG_WRITE, &mux->interrupt_callback, &ioOpts);
+            av_dict_free(&ioOpts);
+        }
         if (result >= 0)
         {
             AVDictionary* opts = nullptr;
@@ -260,6 +343,7 @@ void EgressPipeline::runRtmp()
             return false;
         }
         connected = true;
+        muxConnected.store(true);
         connectFailing = false;
         backoffMs = 1000;
         ++rtmp.connects;
@@ -388,7 +472,7 @@ void EgressPipeline::runRtmp()
             muxAudio = wantAudio;
             muxLayout = layout;
         }
-        bool const armed = !connected && settled && (wantVideo >= 0 || wantAudio >= 0);
+        bool const armed = !connected && settled && (wantVideo >= 0 || wantAudio >= 0) && (!listener || playerWaiting());
 
         while (auto next = interleaver.pop(now))
         {
@@ -453,6 +537,17 @@ void EgressPipeline::runRtmp()
             windowBytes = bytes;
             windowStart = Clock::now();
         }
+        if (listener)
+        {
+            std::lock_guard const lock{player.mu};
+            if (player.refused != 0)
+            {
+                rtmp.failures += player.refused;
+                rtmp.lastError = player.lastError;
+                rtmp.lastErrorAt = player.lastErrorAt;
+                player.refused = 0;
+            }
+        }
         rtmp.connected = connected;
         rtmp.bytes = bytesNow();
         rtmp.video = connected && muxVideo >= 0 ? videoKey(infos[static_cast<std::size_t>(muxVideo)]) : "";
@@ -504,5 +599,14 @@ void EgressPipeline::runRtmp()
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     closeMux(true);
+    if (listenThread.joinable())
+    {
+        listenThread.join();
+    }
+    std::lock_guard const lock{player.mu};
+    if (player.pb != nullptr)
+    {
+        avio_closep(&player.pb);
+    }
 }
 } // namespace srtgw

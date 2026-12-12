@@ -75,10 +75,14 @@ RUN git init /tmp/srt \
 
 RUN git clone --depth 1 --branch "${NVCODEC_REF}" https://github.com/FFmpeg/nv-codec-headers.git /tmp/nv-codec-headers \
     && make -C /tmp/nv-codec-headers install PREFIX=/usr/local
+# Livemotion: an RTMP listener refuses a publisher or player with another stream name (the stream
+# key) instead of only warning (rtmp.mode listener, SPECIFICATION.md §6.7).
+COPY docker/ffmpeg-rtmp-listen-key.patch /tmp/ffmpeg-rtmp-listen-key.patch
 RUN git init /tmp/ffmpeg \
     && git -C /tmp/ffmpeg remote add origin https://github.com/FFmpeg/FFmpeg.git \
     && git -C /tmp/ffmpeg fetch --depth 1 origin "${FFMPEG_REF}" \
     && git -C /tmp/ffmpeg checkout FETCH_HEAD \
+    && git -C /tmp/ffmpeg apply /tmp/ffmpeg-rtmp-listen-key.patch \
     && cd /tmp/ffmpeg && ( ./configure \
         --prefix=/usr/local \
         --enable-gpl --enable-version3 \

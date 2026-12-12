@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.1-lm.12
+
+### Features
+
+- **RTMP ingest.** An ingest channel with `rtmp` reads FLV over RTMP instead of MPEG-TS over SRT and decodes it like an SRT ingest (the demuxer probes the format; video, audio, frame sync and flows are the same). `rtmp.mode` `caller` (the default) plays `url/stream_key` from a server (`rtmp://` or `rtmps://`), reconnecting after 1 s doubling to 10 s; `listener` waits on `rtmp.local_port` (TCP, inside `SRT_PORT_RANGE`, never the same port as another listener) for a publisher such as OBS at `rtmp://<host>:<port>/live` with the stream key as stream name. A connection is a new stream (demuxer restarted); no data for 5 s ends it. No backup link.
+- **RTMP egress listener.** An egress channel with `rtmp.mode` `listener` serves its coded egress to one player at a time at `rtmp://<host>:<port>/live/<stream_key>` (VLC, ffplay, a restreamer): a thread waits for the player and hands its connection to the muxer, which starts it at the next IDR; when the player leaves, the port listens again.
+- A listener's `stream_key` is required (at most 100 characters, no `/ ? #`): FFmpeg's RTMP server only warned about another stream name, the image's FFmpeg is patched (`docker/ffmpeg-rtmp-listen-key.patch`) to refuse a publisher or player with another one (status `rtmp.last_error` "publisher refused" / "player refused"). A listener waits 30 s for a peer, then listens again; the handshake gets 10 s more. RTMPS listeners do not exist (FFmpeg's RTMP server is plain RTMP).
+- Status: `rtmp` for ingest channels too, with `mode`; `peer_url` of a listener is `rtmp://<host>:<port>/live` (`SRT_PEER_URL_HOST` or the announced address), without the key. An ingest's `srt.connected` and `srt.bitrate_bps` (and their metrics) count the RTMP connection; `request` names the TCP port or server.
+- Ingest: a demuxer only reads bytes of the connection it started on. A connection that began while the demuxer waited for data gave it the new stream's first bytes before it restarted, so the next demuxer missed them: harmless for MPEG-TS (it resyncs), fatal for FLV (no header, "Invalid data" until the next connection). Log `ingest_demux_ended` when a demuxer ends on an error.
+- `tests/integration/rtmp_listen.sh`: an OBS-like publisher (a wrong key refused, a second publish taken), a caller ingest from an FFmpeg server, an egress listener with a refused and two accepted players (FLV H.264 + AAC, clean decode); no key in status, channel JSON or log.
+
 ## 1.5.1-lm.11
 
 ### Fixes

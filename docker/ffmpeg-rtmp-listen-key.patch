@@ -1,0 +1,33 @@
+--- a/libavformat/rtmpproto.c
++++ b/libavformat/rtmpproto.c
+@@ -1980,9 +1980,12 @@
+                 pchar = s->filename;
+             }
+             pchar++;
+-            if (strcmp(pchar, filename))
+-                av_log(s, AV_LOG_WARNING, "Unexpected stream %s, expecting"
+-                       " %s\n", filename, pchar);
++            /* Livemotion: a listener takes only the stream it listens for
++             * (the stream key); the name is not logged. */
++            if (strcmp(pchar, filename)) {
++                av_log(s, AV_LOG_ERROR, "Publish refused: unexpected stream name\n");
++                return AVERROR(EACCES);
++            }
+         }
+         rt->state = STATE_RECEIVING;
+     }
+@@ -2007,6 +2010,14 @@
+         return write_status(s, pkt, "NetStream.Publish.Start",
+                             statusmsg, filename);
+     } else if (!strcmp(command, "play")) {
++        /* Livemotion: a player gets the stream only with its name (the
++         * stream key), as a publisher. */
++        const char *want = s->filename ? strrchr(s->filename, '/') : NULL;
++        if (ff_amf_read_string(&gbc, filename, sizeof(filename), &stringlen) ||
++            !want || strcmp(want + 1, filename)) {
++            av_log(s, AV_LOG_ERROR, "Play refused: unexpected stream name\n");
++            return AVERROR(EACCES);
++        }
+         ret = write_begin(s);
+         if (ret < 0)
+             return ret;

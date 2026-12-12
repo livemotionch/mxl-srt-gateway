@@ -200,11 +200,17 @@ struct BytePipe
     // Counts SRT connections: a new one is a new stream (new PIDs, timestamps, format).
     std::uint64_t generation = 0;
 
-    int readSome(std::uint8_t* dst, int size, std::atomic<bool> const& stop)
+    // Bytes of connection `expected` only: -1 once another connection started (its bytes stay for
+    // the next demuxer, which needs them from the start: an FLV header is not sent again).
+    int readSome(std::uint8_t* dst, int size, std::atomic<bool> const& stop, std::uint64_t expected)
     {
         for (int i = 0; i < 10 && !stop.load(); ++i)
         {
             std::unique_lock lock{mu};
+            if (generation != expected)
+            {
+                return -1;
+            }
             if (!bytes.empty())
             {
                 int const n = std::min(size, static_cast<int>(bytes.size()));
@@ -216,6 +222,10 @@ struct BytePipe
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         std::lock_guard const lock{mu};
+        if (generation != expected)
+        {
+            return -1;
+        }
         if (bytes.empty())
         {
             return 0;
@@ -419,12 +429,28 @@ bool openDecoder(AVCodecContext** ctx, AVCodec const* codec, AVCodecParameters c
     }
     return true;
 }
+// RTMP ingest (Livemotion): ends blocking RTMP reads on their deadline or when the channel stops.
+struct RtmpReadInterrupt
+{
+    std::atomic<bool> const* stop = nullptr;
+    std::atomic<std::int64_t> deadlineMs{0};
+};
+
+int rtmpReadInterrupted(void* opaque)
+{
+    auto const* i = static_cast<RtmpReadInterrupt const*>(opaque);
+    std::int64_t const deadline = i->deadlineMs.load();
+    return i->stop->load() || (deadline != 0 && monoNowMs() > deadline) ? 1 : 0;
+}
+
 } // namespace
 
 struct IngestPipeline::Shared
 {
     BytePipe mainPipe;
     BytePipe backupPipe;
+    // RTMP ingest: its connection (under mainPipe.mu).
+    RtmpStatus rtmp;
     // The pipe the demuxer reads and that pipe's connection (IO thread only).
     BytePipe* readingPipe = nullptr;
     std::uint64_t readingGeneration = 0;
@@ -520,7 +546,10 @@ IngestPipeline::IngestPipeline(ChannelConfig config, std::shared_ptr<MxlDomain> 
         gpuFlowsOn_ = true;
     }
     status_.targetFormat = config_.target.label();
-    status_.request = publicRequest(config_, config_.announceAddress.empty() ? config_.srt.localAddress : config_.announceAddress);
+    status_.request = config_.rtmp.enabled()
+                          ? (config_.rtmp.listener() ? "TCP " + (config_.announceAddress.empty() ? std::string("0.0.0.0") : config_.announceAddress) + ":" + std::to_string(config_.rtmp.localPort) + " RTMP listener."
+                                                     : "Outbound TCP to " + rtmpServerLabel(config_.rtmp) + ".")
+                          : publicRequest(config_, config_.announceAddress.empty() ? config_.srt.localAddress : config_.announceAddress);
     setAvDelay(config_.avVideoDelayMs, config_.avAudioDelayMs);
 }
 
@@ -579,8 +608,15 @@ PipelineStatus IngestPipeline::status() const
 void IngestPipeline::start()
 {
     stop_.store(false);
-    mainLink_ = std::thread([this] { runLink(false); });
-    if (config_.backup.enabled)
+    if (config_.rtmp.enabled())
+    {
+        mainLink_ = std::thread([this] { runRtmpLink(); });
+    }
+    else
+    {
+        mainLink_ = std::thread([this] { runLink(false); });
+    }
+    if (config_.backup.enabled && !config_.rtmp.enabled())
     {
         backupLink_ = std::thread([this] { runLink(true); });
     }
@@ -701,6 +737,143 @@ void IngestPipeline::runLink(bool backup)
     link.closeAll();
 }
 
+void IngestPipeline::runRtmpLink()
+{
+    // RTMP ingest (Livemotion, SPECIFICATION.md §6.7): the FLV that FFmpeg's RTMP protocol reads
+    // goes into the main pipe, which runIo demuxes like the SRT's MPEG-TS (the format is probed).
+    // A new connection is a new stream (generation). caller: plays url/stream_key, reconnecting
+    // after 1 s doubling to 10 s. listener: waits for a publisher of the stream key on local_port
+    // (30 s, then it listens again; other stream names are refused, the FFmpeg patch).
+    constexpr std::int64_t kConnectTimeoutMs = 10000;
+    constexpr std::int64_t kReadTimeoutMs = 5000;
+    constexpr int kListenTimeoutS = 30;
+    ffmpegOnce();
+    auto const& cfg = config_.rtmp;
+    bool const listener = cfg.listener();
+    std::string const url = rtmpPublishUrl(cfg);
+    std::string const server = rtmpServerLabel(cfg);
+    auto& pipe = shared_->mainPipe;
+    {
+        std::lock_guard const lock{pipe.mu};
+        shared_->rtmp.active = true;
+        shared_->rtmp.server = server;
+    }
+    RtmpReadInterrupt interrupt;
+    interrupt.stop = &stop_;
+    AVIOInterruptCB const cb{rtmpReadInterrupted, &interrupt};
+    int backoffMs = 1000;
+    std::string lastLogged;
+    std::uint64_t total = 0;
+    auto failed = [&](std::string const& what, std::string const& error) {
+        std::string const reason = what + ": " + error;
+        if (reason != lastLogged)
+        {
+            log::warn("rtmp_ingest_failed", {{"channel", config_.id}, {"server", server}, {"error", reason}});
+            lastLogged = reason;
+        }
+        std::lock_guard const lock{pipe.mu};
+        ++shared_->rtmp.failures;
+        shared_->rtmp.lastError = reason;
+        shared_->rtmp.lastErrorAt = utcNowIso();
+        ++pipe.failures.total;
+        pipe.failures.reason = "rtmp_" + reason;
+        pipe.failures.at = shared_->rtmp.lastErrorAt;
+    };
+    while (!stop_.load())
+    {
+        AVIOContext* io = nullptr;
+        AVDictionary* opts = nullptr;
+        if (listener)
+        {
+            av_dict_set(&opts, "listen", "1", 0);
+            av_dict_set(&opts, "timeout", std::to_string(kListenTimeoutS).c_str(), 0);
+        }
+        else
+        {
+            av_dict_set(&opts, "rtmp_live", "live", 0);
+        }
+        interrupt.deadlineMs.store(monoNowMs() + kConnectTimeoutMs + (listener ? kListenTimeoutS * 1000 : 0));
+        int const opened = avio_open2(&io, url.c_str(), AVIO_FLAG_READ, &cb, &opts);
+        av_dict_free(&opts);
+        interrupt.deadlineMs.store(0);
+        if (opened < 0)
+        {
+            if (stop_.load())
+            {
+                break;
+            }
+            if (listener && opened == AVERROR(ETIMEDOUT))
+            {
+                continue; // nobody published: listen again
+            }
+            failed(listener ? "publisher refused" : "connect", ffError(opened));
+            sleepUnlessStopped(stop_, listener ? 200 : backoffMs);
+            backoffMs = listener ? 1000 : std::min(10000, backoffMs * 2);
+            continue;
+        }
+        backoffMs = 1000;
+        lastLogged.clear();
+        log::info("rtmp_connected", {{"channel", config_.id}, {"server", server}, {"direction", "ingest"}});
+        {
+            std::lock_guard const lock{pipe.mu};
+            pipe.bytes.clear();
+            ++pipe.generation;
+            pipe.up = true;
+            pipe.peer = server;
+            pipe.stats = SrtStats{};
+            pipe.stats.connected = true;
+            pipe.stats.peer = server;
+            shared_->rtmp.connected = true;
+            ++shared_->rtmp.connects;
+        }
+        std::vector<std::uint8_t> buffer(64 * 1024);
+        auto windowStart = std::chrono::steady_clock::now();
+        std::uint64_t windowBytes = 0;
+        std::string lost;
+        while (!stop_.load())
+        {
+            interrupt.deadlineMs.store(monoNowMs() + kReadTimeoutMs);
+            int const n = avio_read_partial(io, buffer.data(), static_cast<int>(buffer.size()));
+            interrupt.deadlineMs.store(0);
+            if (n < 0)
+            {
+                lost = n == AVERROR_EXIT ? std::string("no data for 5 s") : ffError(n);
+                break;
+            }
+            if (n > 0)
+            {
+                appendPipe(pipe, buffer.data(), n);
+                total += static_cast<std::uint64_t>(n);
+                windowBytes += static_cast<std::uint64_t>(n);
+            }
+            auto const elapsed = std::chrono::steady_clock::now() - windowStart;
+            if (elapsed >= std::chrono::seconds(1))
+            {
+                double const bps = static_cast<double>(windowBytes) * 8.0 / std::chrono::duration<double>(elapsed).count();
+                windowBytes = 0;
+                windowStart = std::chrono::steady_clock::now();
+                std::lock_guard const lock{pipe.mu};
+                pipe.stats.bitrateBps = bps;
+                pipe.stats.connected = true;
+                shared_->rtmp.bitrateBps = static_cast<std::int64_t>(bps);
+                shared_->rtmp.bytes = total;
+            }
+        }
+        avio_closep(&io);
+        if (!stop_.load())
+        {
+            log::warn("rtmp_disconnected", {{"channel", config_.id}, {"server", server}, {"error", lost}});
+            failed("connection lost", lost);
+        }
+        std::lock_guard const lock{pipe.mu};
+        pipe.up = false;
+        pipe.stats = SrtStats{};
+        shared_->rtmp.connected = false;
+        shared_->rtmp.bitrateBps = 0;
+        shared_->rtmp.bytes = total;
+    }
+}
+
 int readActive(void* opaque, std::uint8_t* buf, int bufSize)
 {
     auto* self = static_cast<IngestPipeline*>(opaque);
@@ -797,7 +970,7 @@ int readActive(void* opaque, std::uint8_t* buf, int bufSize)
             shared.restartDemux = true;
             return AVERROR_EOF;
         }
-        int const n = pipe->readSome(buf, bufSize, self->stop_);
+        int const n = pipe->readSome(buf, bufSize, self->stop_, shared.readingGeneration);
         if (n > 0)
         {
             return n;
@@ -1074,6 +1247,10 @@ void IngestPipeline::runIo()
             }
             if (read < 0)
             {
+                if (read != AVERROR_EOF && read != AVERROR_EXIT)
+                {
+                    log::warn("ingest_demux_ended", {{"channel", config_.id}, {"error", ffError(read)}});
+                }
                 break;
             }
             // The 33-bit MPEG-TS PTS wraps every 26.5 h. FFmpeg undoes that only for a stream that
@@ -1568,6 +1745,7 @@ void IngestPipeline::runClock()
         std::vector<Shared::AudioQ> audioCopy;
         bool failover = false;
         SrtStats srtStats;
+        RtmpStatus rtmpStatus;
         ConnectFailure connectFailure;
         std::string peer;
         double decodeFps = 0;
@@ -1700,6 +1878,7 @@ void IngestPipeline::runClock()
             srtStats = shared_->active == 1 ? shared_->backupPipe.stats : shared_->mainPipe.stats;
             peer = shared_->active == 1 ? shared_->backupPipe.peer : shared_->mainPipe.peer;
             connectFailure = shared_->mainPipe.failures;
+            rtmpStatus = shared_->rtmp;
             if (!shared_->mainPipe.up && shared_->active == 0)
             {
                 srtStats.connected = false;
@@ -1961,6 +2140,7 @@ void IngestPipeline::runClock()
         }
         status.peer = peer;
         status.srt = srtStats;
+        status.rtmp = rtmpStatus;
         status.connectFailure = connectFailure;
         status.sourceFormat = sourceFormat;
         status.targetFormat = config_.target.label();

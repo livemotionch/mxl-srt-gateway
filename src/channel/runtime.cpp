@@ -166,7 +166,7 @@ void ChannelManager::start()
     ids_ = makeNmosIds(config.nmosSeed);
     for (auto const& channel : config.channels)
     {
-        if (!channel.enabled || channel.srt.mode == "caller" || channel.srt.localPort == 0)
+        if (!channel.enabled || channel.rtmp.enabled() || channel.srt.mode == "caller" || channel.srt.localPort == 0)
         {
             continue;
         }
@@ -567,7 +567,8 @@ std::string ChannelManager::channelJson(std::string const& id, bool wrapped) con
         << ",\"audio\":" << status.avResyncsAudio << "}" << ",\"decode_fps\":" << status.decodeFps << ",\"codec_delay_ms\":" << status.codecDelayMs
         << ",\"encode_fps\":" << status.encodeFps << ",\"failover_active\":" << (status.failover ? "true" : "false") << ",\"timecode\":\""
         << jsonEscape(status.timecode) << "\",\"request\":\"" << jsonEscape(status.request) << "\",\"peer_url\":\""
-        << jsonEscape(channel.rtmp.enabled() ? std::string() : peerUrl(channel.srt, config.hostAddress, false, config.peerUrlHost))
+        << jsonEscape(channel.rtmp.enabled() ? rtmpPeerUrl(channel.rtmp, !config.peerUrlHost.empty() ? config.peerUrlHost : config.hostAddress)
+                                             : peerUrl(channel.srt, config.hostAddress, false, config.peerUrlHost))
         << "\",\"protocol\":\"" << (channel.rtmp.enabled() ? "rtmp" : "srt") << "\",\"connect_failures\":" << status.connectFailure.total
         << ",\"last_failure\":\"" << jsonEscape(status.connectFailure.reason) << "\",\"last_failure_at\":\"" << jsonEscape(status.connectFailure.at)
         << "\",\"srt\":{\"rtt_ms\":" << status.srt.rttMs
@@ -657,9 +658,9 @@ std::string ChannelManager::channelJson(std::string const& id, bool wrapped) con
     }
     if (channel.rtmp.enabled())
     {
-        // RTMP egress (Livemotion): the server, never the stream key.
+        // RTMP (Livemotion): the server (a listener: rtmp://0.0.0.0:<port>/live), never the stream key.
         auto const& r = status.rtmp;
-        out << ",\"rtmp\":{\"server\":\"" << jsonEscape(rtmpServerLabel(channel.rtmp)) << "\",\"stream_key_set\":"
+        out << ",\"rtmp\":{\"mode\":\"" << jsonEscape(channel.rtmp.mode) << "\",\"server\":\"" << jsonEscape(rtmpServerLabel(channel.rtmp)) << "\",\"stream_key_set\":"
             << (channel.rtmp.streamKey.empty() ? "false" : "true") << ",\"connected\":" << (r.connected ? "true" : "false") << ",\"connects\":" << r.connects
             << ",\"failures\":" << r.failures << ",\"last_error\":\"" << jsonEscape(r.lastError) << "\",\"last_error_at\":\"" << jsonEscape(r.lastErrorAt)
             << "\",\"bytes\":" << r.bytes << ",\"bitrate_bps\":" << r.bitrateBps << ",\"video\":\"" << jsonEscape(r.video) << "\",\"audio\":\""
